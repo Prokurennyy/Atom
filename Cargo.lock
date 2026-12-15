@@ -30,6 +30,7 @@ name = "atom"
 version = "0.1.0"
 dependencies = [
  "atom-core",
+ "serde",
  "serde_json",
  "tao",
  "webview2-com",

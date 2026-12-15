@@ -1,32 +1,40 @@
 //! Atom — лёгкий браузер на Rust.
 //!
-//! Окно делится на две части, каждая — своя веб-панель WebView2:
-//! - сверху панель адреса (`ui/bar.html`);
-//! - ниже страница: сайт или внутренняя страница Atom (`pages.rs`).
+//! Окно: сверху панель (`ui/bar.html`: вкладки и адресная строка), ниже — страница
+//! активной вкладки. У каждой вкладки своя веб-панель WebView2; неактивные вкладки
+//! проходят лестницу сна (`atom_core::sleep`): скрыта → заморожена → выгружена.
 //!
-//! Команды от наших страниц приходят как `ТОКЕН|команда|аргумент`. Rust выполняет их,
-//! только если совпал токен (он новый при каждом запуске) и отправитель — сама панель
-//! адреса или внутренняя страница `https://atom.localhost/…`. Обычный сайт может прислать
-//! только безобидные сигналы без данных (`!nav`, `!key|…`), см. `pages::PAGE_SCRIPT`.
+//! Команды от наших страниц приходят как `ТОКЕН|команда|аргумент` и выполняются,
+//! только если совпал токен (новый при каждом запуске) и отправитель — наша панель,
+//! всплывающее окно или внутренняя страница `https://atom.localhost/…`. Обычный сайт
+//! может прислать только безобидные сигналы без данных (`!nav`, `!key|…`).
 
 // В релизе не показываем окно консоли.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod engine;
 mod fatal;
 mod memory;
 mod pages;
 mod updater;
 
 use atom_core::{
+    bookmarks::Bookmarks,
+    history::History,
     omnibox,
+    session::{SavedTab, SavedWindow, Session},
     settings::{SearchEngine, Settings},
+    sleep::{self, Stage, Step},
+    store,
 };
+use pages::{Download, Shared};
 use std::{
-    sync::{Arc, RwLock},
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use tao::{
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     window::{Window, WindowBuilder},
@@ -36,38 +44,98 @@ use wry::{
     NewWindowResponse, PageLoadEvent, Rect, Theme, WebContext, WebView, WebViewBuilder,
 };
 
-const BAR_HEIGHT: f64 = 52.0;
+/// Высота панели: полоса вкладок (44) + адресная строка (52).
+const BAR_HEIGHT: f64 = 96.0;
+const MEM_POLL: Duration = Duration::from_secs(5);
+const MEM_POLL_OPEN: Duration = Duration::from_secs(1);
+const MAX_CLOSED: usize = 25;
 
-/// События от веб-панелей в главный цикл.
-enum UserEvent {
-    /// Сообщение от страницы. `trusted` — отправитель наша страница, а не сайт.
-    Message { trusted: bool, text: String },
-    /// Страница загрузилась: обновить адресную строку.
-    PageLoaded,
-    /// Сменился заголовок страницы.
-    Title(String),
-    /// Сайт хочет открыть новое окно — пока вкладок нет, открываем здесь же.
-    OpenHere(String),
-    /// Проверка обновлений закончилась: время проверки, что нашли, вручную ли.
-    UpdateChecked(Option<u64>, Option<updater::Found>, bool),
+/// Кто прислал сообщение.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Bar,
+    Popup,
+    Tab(u64),
 }
 
-/// Всё, что нужно обработчику команд.
+/// События от веб-панелей и фоновых потоков в главный цикл.
+enum UserEvent {
+    Message { from: Source, trusted: bool, text: String },
+    PageLoaded(u64),
+    Title(u64, String),
+    /// Сайт хочет открыть новое окно — открываем вкладку.
+    OpenTab(String),
+    DownloadStarted(String, PathBuf),
+    DownloadFinished(String, Option<PathBuf>, bool),
+    UpdateChecked(Option<u64>, Option<updater::Found>, bool),
+    /// Память страниц по главным кадрам и память остальных процессов движка.
+    MemoryDetail(Vec<(u32, u64)>, u64),
+}
+
+struct Tab {
+    id: u64,
+    /// `None` — вкладка выгружена (спит), движка нет.
+    view: Option<WebView>,
+    url: String,
+    title: String,
+    /// Адрес, для которого пришёл заголовок: заголовок мог прийти раньше адреса.
+    title_url: String,
+    stage: Stage,
+    hidden_at: Instant,
+    next_check: Option<Instant>,
+    audio: bool,
+    history_id: Option<u64>,
+    history_url: String,
+    frame_id: Option<u32>,
+    mem: u64,
+}
+
+impl Tab {
+    fn asleep(id: u64, url: &str, title: &str) -> Tab {
+        Tab {
+            id,
+            view: None,
+            url: url.into(),
+            title: title.into(),
+            title_url: url.into(),
+            stage: Stage::Asleep,
+            hidden_at: Instant::now(),
+            next_check: None,
+            audio: false,
+            history_id: None,
+            history_url: String::new(),
+            frame_id: None,
+            mem: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PopupKind {
+    Memory,
+    Menu,
+}
+
 struct App {
     window: Window,
     bar: WebView,
-    content: WebView,
+    bar_frame: Option<u32>,
+    tabs: Vec<Tab>,
+    active: u64,
+    next_id: u64,
+    closed: Vec<SavedTab>,
     token: String,
-    settings: Arc<RwLock<Settings>>,
+    shared: Arc<Shared>,
     hidden: bool,
     update: Option<updater::Found>,
     proxy: EventLoopProxy<UserEvent>,
-    /// Нужен, чтобы создавать новые веб-панели (окно памяти) с той же папкой данных.
+    /// Нужен, чтобы создавать новые веб-панели с той же папкой данных.
     context: WebContext,
-    /// Окно памяти: создаётся по клику и уничтожается при закрытии (правило 2).
-    mem_popup: Option<WebView>,
-    /// Когда следующий раз обновить счётчик памяти.
+    /// Окно памяти или меню: создаётся по клику и уничтожается при закрытии (правило 2).
+    popup: Option<(PopupKind, WebView)>,
     next_mem_poll: Instant,
+    next_download_id: u64,
+    last_window: Option<SavedWindow>,
 }
 
 fn main() {
@@ -81,151 +149,174 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // После «Перезапустить» даём старому движку закрыться: с другими аргументами
     // новый не запустится, пока жив старый.
     if std::env::args().any(|a| a == "--restarted") {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        std::thread::sleep(Duration::from_millis(1500));
     }
+    let dir = Settings::dir();
+    let settings = Settings::load();
+    let shared = Arc::new(Shared {
+        history: Mutex::new(History::open(&dir.join("history.jsonl"), settings.history_days, store::now())),
+        bookmarks: Mutex::new(Bookmarks::open(&dir.join("bookmarks.json"))),
+        downloads: Mutex::new(Vec::new()),
+        settings: RwLock::new(settings.clone()),
+    });
+    let mut session: Session = store::load_json(&dir.join("session.json"));
+    if !settings.restore_session() {
+        session.tabs.clear();
+    }
+
     let token = pages::new_token();
-    let settings = Arc::new(RwLock::new(Settings::load()));
-    let (browser_args, content_theme) = {
-        let s = settings.read().map(|s| s.clone()).unwrap_or_default();
-        (s.browser_args(), site_theme(s.dark_mode()))
-    };
+    let browser_args = settings.browser_args();
     let _ = pages::STARTED_ARGS.set(browser_args.clone());
-    let first_run = settings.read().map(|s| s.is_first_run()).unwrap_or(true);
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let window = WindowBuilder::new()
+    let mut builder = WindowBuilder::new()
         .with_title("Atom")
         .with_window_icon(window_icon())
-        .with_inner_size(LogicalSize::new(1280.0, 800.0))
-        .with_min_inner_size(LogicalSize::new(480.0, 320.0))
-        .build(&event_loop)?;
-    let (width, height) = logical_size(&window);
+        .with_min_inner_size(LogicalSize::new(560.0, 360.0));
+    // Окно там же и того же размера, что в прошлый раз — если тот монитор на месте.
+    let saved = session.window.filter(|w| {
+        w.width >= 400
+            && w.height >= 300
+            && event_loop.available_monitors().any(|m| {
+                let (p, s) = (m.position(), m.size());
+                w.x + 120 > p.x && w.x < p.x + s.width as i32 - 40 && w.y + 40 > p.y && w.y < p.y + s.height as i32 - 40
+            })
+    });
+    builder = match saved {
+        Some(w) => builder
+            .with_inner_size(PhysicalSize::new(w.width, w.height))
+            .with_position(PhysicalPosition::new(w.x, w.y))
+            .with_maximized(w.maximized),
+        None => builder.with_inner_size(LogicalSize::new(1280.0, 800.0)),
+    };
+    let window = builder.build(&event_loop)?;
+    let (width, _) = logical_size(&window);
 
-    // Данные движка (cookie, кэш) — в %LOCALAPPDATA%\Atom\WebView2, а не рядом с exe:
-    // в папку с программой может не быть прав на запись.
-    let mut context = WebContext::new(Some(Settings::dir().join("WebView2")));
-
+    // Данные движка (cookie, кэш, пароли) — в %LOCALAPPDATA%\Atom\WebView2.
+    let mut context = WebContext::new(Some(dir.join("WebView2")));
     let bar_proxy = event_loop.create_proxy();
     let bar = windows_options(WebViewBuilder::new_with_web_context(&mut context), &browser_args, Theme::Dark)
         .with_bounds(bar_bounds(width))
-        .with_html(pages::bar(&token, settings.read().map(|s| s.ui_language().to_string()).unwrap_or_default().as_str()))
-        .with_background_color((18, 18, 18, 255))
+        .with_html(pages::bar(&token, settings.ui_language()))
+        .with_background_color((10, 10, 10, 255))
         .with_ipc_handler(move |req| {
-            let _ = bar_proxy.send_event(UserEvent::Message { trusted: true, text: req.into_body() });
+            let _ = bar_proxy.send_event(UserEvent::Message { from: Source::Bar, trusted: true, text: req.into_body() });
         })
         .build_as_child(&window)?;
 
-    let (serve_token, serve_settings) = (token.clone(), settings.clone());
-    let ipc_proxy = event_loop.create_proxy();
-    let load_proxy = event_loop.create_proxy();
-    let title_proxy = event_loop.create_proxy();
-    let open_proxy = event_loop.create_proxy();
-    let content = windows_options(WebViewBuilder::new_with_web_context(&mut context), &browser_args, content_theme)
-        .with_bounds(content_bounds(width, height))
-        .with_background_color((10, 10, 10, 255)) // без белой вспышки до загрузки
-        .with_custom_protocol("atom".into(), move |_id, req| {
-            pages::serve(&req, &serve_token, &serve_settings)
-        })
-        .with_url(if first_run { pages::WELCOME_URL } else { pages::START_URL })
-        .with_initialization_script_for_main_only(pages::PAGE_SCRIPT, true)
-        .with_ipc_handler(move |req| {
-            // Адрес отправителя сообщает сам движок, сайт его подделать не может.
-            let trusted = req.uri().to_string().starts_with(pages::ORIGIN);
-            let _ = ipc_proxy.send_event(UserEvent::Message { trusted, text: req.into_body() });
-        })
-        .with_on_page_load_handler(move |event, _url| {
-            if let PageLoadEvent::Finished = event {
-                let _ = load_proxy.send_event(UserEvent::PageLoaded);
-            }
-        })
-        .with_document_title_changed_handler(move |title| {
-            let _ = title_proxy.send_event(UserEvent::Title(title));
-        })
-        .with_new_window_req_handler(move |url, _features| {
-            let _ = open_proxy.send_event(UserEvent::OpenHere(url));
-            NewWindowResponse::Deny
-        })
-        .build_as_child(&window)?;
-
-    let proxy = event_loop.create_proxy();
     let mut app = App {
         window,
+        bar_frame: engine::main_frame_id(&bar),
         bar,
-        content,
+        tabs: Vec::new(),
+        active: 0,
+        next_id: 1,
+        closed: Vec::new(),
         token,
-        settings,
+        shared,
         hidden: false,
         update: None,
-        proxy,
+        proxy: event_loop.create_proxy(),
         context,
-        mem_popup: None,
+        popup: None,
         next_mem_poll: Instant::now() + Duration::from_secs(2),
+        next_download_id: 1,
+        last_window: saved,
     };
+    engine::configure_profile(&app.bar, settings.save_passwords, settings.autofill);
+
+    // Вкладки: первый запуск — приветствие; иначе прошлый сеанс (все спят, грузится
+    // только активная — ленивый запуск); иначе новая вкладка.
+    if settings.is_first_run() {
+        app.new_tab(pages::WELCOME_URL, true, false);
+    } else if !session.tabs.is_empty() {
+        for saved in &session.tabs {
+            let id = app.next_id;
+            app.next_id += 1;
+            let url = if saved.url.is_empty() { pages::START_URL } else { saved.url.as_str() };
+            app.tabs.push(Tab::asleep(id, url, &saved.title));
+        }
+        let id = app.tabs[session.active_index()].id;
+        app.activate(id);
+    } else {
+        app.new_tab(pages::START_URL, true, false);
+    }
 
     // Автообновление: один раз при запуске и не чаще раза в сутки (правило 3).
-    let due = app
-        .settings
-        .read()
-        .map(|s| s.auto_update && atom_core::update::is_due(s.last_update_check, updater::now()))
-        .unwrap_or(false);
-    if due && updater::VERSION != "0.0.0-dev" {
+    if settings.auto_update && atom_core::update::is_due(settings.last_update_check, updater::now()) && updater::VERSION != "0.0.0-dev" {
         app.check_updates(false);
     }
 
     event_loop.run(move |event, _, control_flow| {
-        // Правило 3: ждём событий, а не крутим цикл. В простое — 0% процессора.
-        *control_flow = ControlFlow::Wait;
-
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                app.remember_window();
+                app.save_session();
                 *control_flow = ControlFlow::Exit;
+                return;
             }
-            Event::WindowEvent { event: WindowEvent::Resized(_), .. }
-            | Event::WindowEvent { event: WindowEvent::ScaleFactorChanged { .. }, .. } => app.on_resize(),
-            Event::UserEvent(UserEvent::Message { trusted, text }) => app.on_message(trusted, &text),
-            Event::UserEvent(UserEvent::PageLoaded) => app.sync_address(),
-            Event::UserEvent(UserEvent::Title(title)) => app.on_title(&title),
-            Event::UserEvent(UserEvent::OpenHere(url)) => app.open_here(&url),
-            Event::UserEvent(UserEvent::UpdateChecked(checked, found, manual)) => app.on_update_checked(checked, found, manual),
-            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.poll_memory(),
+            Event::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }, .. } => app.on_resize(),
+            Event::WindowEvent { event: WindowEvent::Moved(_), .. } => app.remember_window(),
+            Event::UserEvent(event) => app.on_user_event(event),
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.on_timer(),
             _ => {}
         }
-        if *control_flow != ControlFlow::Exit {
-            *control_flow = app.control_flow();
-        }
+        // Правило 3: ждём событий, а не крутим цикл. Просыпаемся только к замеру
+        // памяти (если окно открыто) или к следующей ступени сна какой-нибудь вкладки.
+        *control_flow = app.control_flow();
     });
 }
 
 impl App {
-    fn on_resize(&mut self) {
-        // Окно памяти привязано к углу — при изменении размера просто закрываем.
-        self.close_memory();
-        // Свёрнутое окно: прячем веб-панели. Движок перестаёт их рисовать и замедляет
-        // таймеры страниц, а звук продолжает играть (правило 3).
-        let minimized = self.window.is_minimized();
-        if minimized != self.hidden {
-            self.hidden = minimized;
-            if !minimized {
-                self.next_mem_poll = Instant::now(); // сразу свежая цифра после разворачивания
+    // ───────────────────────── события ─────────────────────────
+
+    fn on_user_event(&mut self, event: UserEvent) {
+        match event {
+            UserEvent::Message { from, trusted, text } => self.on_message(from, trusted, &text),
+            UserEvent::PageLoaded(id) => self.on_page_changed(id),
+            UserEvent::Title(id, title) => self.on_title(id, title),
+            UserEvent::OpenTab(url) => {
+                // Только обычные сайты: никаких javascript:, file: и прочего из чужих окон.
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    self.new_tab(&url, true, true);
+                }
             }
-            let _ = self.bar.set_visible(!minimized);
-            let _ = self.content.set_visible(!minimized);
-            background_mode(&[&self.bar, &self.content], minimized);
-        }
-        if !minimized {
-            let (w, h) = logical_size(&self.window);
-            let _ = self.bar.set_bounds(bar_bounds(w));
-            let _ = self.content.set_bounds(content_bounds(w, h));
+            UserEvent::DownloadStarted(url, path) => self.on_download_started(url, path),
+            UserEvent::DownloadFinished(url, path, ok) => self.on_download_finished(url, path, ok),
+            UserEvent::UpdateChecked(checked, found, manual) => self.on_update_checked(checked, found, manual),
+            UserEvent::MemoryDetail(frames, other) => self.on_memory_detail(frames, other),
         }
     }
 
-    fn on_message(&mut self, trusted: bool, text: &str) {
+    fn on_timer(&mut self) {
+        let now = Instant::now();
+        if now >= self.next_mem_poll {
+            self.poll_memory();
+        }
+        self.tick_tabs();
+    }
+
+    fn control_flow(&self) -> ControlFlow {
+        let mut next: Option<Instant> = self.tabs.iter().filter_map(|t| t.next_check).min();
+        if self.mem_counter_on() && !self.hidden {
+            next = Some(next.map_or(self.next_mem_poll, |n| n.min(self.next_mem_poll)));
+        }
+        match next {
+            Some(when) => ControlFlow::WaitUntil(when),
+            None => ControlFlow::Wait,
+        }
+    }
+
+    fn on_message(&mut self, from: Source, trusted: bool, text: &str) {
         // Сигналы без данных — от любой страницы. Выполнить их безопасно.
         if let Some(signal) = text.strip_prefix('!') {
             match signal {
-                "nav" => self.sync_address(),
-                "key|focus" => self.focus_address(),
-                "key|home" => self.go_home(),
+                "nav" => {
+                    if let Source::Tab(id) = from {
+                        self.on_page_changed(id);
+                    }
+                }
+                s if s.starts_with("key|") => self.on_key(&s[4..]),
                 _ => {}
             }
             return;
@@ -238,44 +329,96 @@ impl App {
         }
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("");
+        let id_arg = arg.parse::<u64>().unwrap_or(0);
         match cmd {
-            "go" => {
-                let engine = self.settings.read().map(|s| s.engine()).unwrap_or_default();
-                if let Some(url) = omnibox::resolve(arg, engine) {
-                    let _ = self.content.load_url(&url);
-                    let _ = self.content.focus();
-                }
-            }
-            "back" => {
-                let _ = self.content.go_back();
-            }
-            "forward" => {
-                let _ = self.content.go_forward();
-            }
-            "reload" => {
-                let _ = self.content.reload();
-            }
-            "home" => self.go_home(),
             "ready" => {
-                // Панель (пере)загрузилась: адрес и кнопка обновления.
+                self.push_tabs();
                 self.sync_address();
                 self.show_update_button();
+                self.push_downloads();
+                self.next_mem_poll = Instant::now();
             }
-            "settings" => {
-                let _ = self.content.load_url(pages::SETTINGS_URL);
-            }
-            "set" => self.set_option(arg),
-            "check_update" => self.check_updates(true),
-            "mem" => {
-                if self.mem_popup.is_some() {
-                    self.close_memory();
-                } else {
-                    self.open_memory();
+            "go" => {
+                let engine = self.shared.settings().engine();
+                if let Some(url) = omnibox::resolve(arg, engine) {
+                    self.navigate_active(&url);
                 }
             }
+            "back" => self.with_active_view(|v| {
+                let _ = v.go_back();
+            }),
+            "forward" => self.with_active_view(|v| {
+                let _ = v.go_forward();
+            }),
+            "reload" => self.with_active_view(|v| {
+                let _ = v.reload();
+            }),
+            "tab_new" => {
+                self.close_popup();
+                self.new_tab(pages::START_URL, true, false);
+                self.focus_address();
+            }
+            "tab_select" => self.activate(id_arg),
+            "tab_close" => self.close_tab(id_arg),
+            "tab_sleep" => self.sleep_tab(id_arg),
+            "key" => self.on_key(arg),
+            "key_reopen" => {
+                self.close_popup();
+                self.on_key("reopen");
+            }
+            "star" => self.toggle_bookmark(),
+            "mem" => self.toggle_popup(PopupKind::Memory),
+            "menu" => self.toggle_popup(PopupKind::Menu),
+            "popup_close" => self.close_popup(),
             "mem_ready" => self.poll_memory(),
-            "mem_close" => self.close_memory(),
+            "open_history" => self.open_internal(pages::HISTORY_URL),
+            "open_bookmarks" => self.open_internal(pages::BOOKMARKS_URL),
+            "open_downloads" | "downloads" => self.open_internal(pages::DOWNLOADS_URL),
+            "settings" => self.open_internal(pages::SETTINGS_URL),
+            "set" => self.set_option(arg),
+            "engine" => {
+                if let Some(engine) = SearchEngine::from_id(arg) {
+                    self.update_settings(|s| s.search_engine = Some(engine));
+                    self.navigate_active(pages::START_URL);
+                }
+            }
+            "history_clear" => {
+                if let Ok(mut h) = self.shared.history.lock() {
+                    h.clear();
+                }
+                engine::clear(&self.bar, engine::Clear::History);
+                for t in &mut self.tabs {
+                    t.history_id = None;
+                }
+            }
+            "history_delete" => {
+                if let Ok(mut h) = self.shared.history.lock() {
+                    h.delete(id_arg);
+                }
+            }
+            "bookmark_remove" => {
+                if let Ok(mut b) = self.shared.bookmarks.lock() {
+                    b.remove(arg);
+                }
+                self.sync_address();
+            }
+            "clear_passwords" => engine::clear(&self.bar, engine::Clear::Passwords),
+            "download_open" | "download_show" => self.open_download(id_arg, cmd == "download_show"),
+            "check_update" => self.check_updates(true),
+            "update" => {
+                if let Some(updater::Found::Ready { installer, .. }) = &self.update {
+                    if updater::install(installer).is_ok() {
+                        self.save_session();
+                        // Закрываемся, установщик заменит файлы и запустит Atom снова.
+                        std::process::exit(0);
+                    }
+                } else if let Some(updater::Found::Available { page, .. }) = &self.update {
+                    let page = page.clone();
+                    self.new_tab(&page, true, true);
+                }
+            }
             "restart" => {
+                self.save_session();
                 if let Ok(exe) = std::env::current_exe() {
                     if std::process::Command::new(exe).arg("--restarted").spawn().is_ok() {
                         std::process::exit(0);
@@ -287,149 +430,749 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
             }
-            "update" => {
-                if let Some(updater::Found::Ready { installer, .. }) = &self.update {
-                    if updater::install(installer).is_ok() {
-                        // Закрываемся, установщик заменит файлы и запустит Atom снова.
-                        std::process::exit(0);
-                    }
-                } else if let Some(updater::Found::Available { page, .. }) = &self.update {
-                    let _ = self.content.load_url(page);
+            _ => {}
+        }
+        let _ = from;
+    }
+
+    fn on_key(&mut self, key: &str) {
+        match key {
+            "focus" => self.focus_address(),
+            "home" => self.navigate_active(pages::START_URL),
+            "newtab" => {
+                self.new_tab(pages::START_URL, true, false);
+                self.focus_address();
+            }
+            "close" => self.close_tab(self.active),
+            "next" | "prev" => {
+                if let Some(i) = self.index(self.active) {
+                    let n = self.tabs.len();
+                    let j = if key == "next" { (i + 1) % n } else { (i + n - 1) % n };
+                    let id = self.tabs[j].id;
+                    self.activate(id);
                 }
             }
-            "engine" => {
-                if let Some(engine) = SearchEngine::from_id(arg) {
-                    if let Ok(mut s) = self.settings.write() {
-                        s.search_engine = Some(engine);
-                        let _ = s.save();
+            "reopen" => {
+                if let Some(t) = self.closed.pop() {
+                    self.new_tab(&t.url, true, true);
+                }
+            }
+            "history" => self.open_internal(pages::HISTORY_URL),
+            "downloads" => self.open_internal(pages::DOWNLOADS_URL),
+            "bookmarks" => self.open_internal(pages::BOOKMARKS_URL),
+            "bookmark" => self.toggle_bookmark(),
+            k if k.starts_with("tab") => {
+                if let Ok(n) = k[3..].parse::<usize>() {
+                    // Ctrl+9 — последняя вкладка, как в Chrome.
+                    let i = if n == 9 { self.tabs.len().saturating_sub(1) } else { n.saturating_sub(1) };
+                    if let Some(t) = self.tabs.get(i) {
+                        let id = t.id;
+                        self.activate(id);
                     }
-                    let _ = self.content.load_url(pages::START_URL);
                 }
             }
             _ => {}
         }
     }
 
-    /// Изменение настройки со страницы настроек: `ключ=значение`.
-    fn set_option(&mut self, arg: &str) {
-        let (key, value) = arg.split_once('=').unwrap_or((arg, ""));
-        let mut language_changed = false;
-        let mut dark_changed = false;
-        if let Ok(mut s) = self.settings.write() {
-            match key {
-                "dark_sites" if matches!(value, "off" | "native" | "all") => {
-                    s.dark_sites = value.to_string();
-                    dark_changed = true;
-                }
-                "no_autoplay" => s.no_autoplay = value == "true",
-                "reduce_motion" => s.reduce_motion = value == "true",
-                "mem_counter" => s.mem_counter = value == "true",
-                "engine" => match SearchEngine::from_id(value) {
-                    Some(engine) => s.search_engine = Some(engine),
-                    None => return,
-                },
-                "language" => {
-                    s.language = matches!(value, "ru" | "uk" | "en").then(|| value.to_string());
-                    language_changed = true;
-                }
-                "auto_update" => s.auto_update = value == "true",
-                _ => return,
-            }
-            let _ = s.save();
-        }
-        if key == "mem_counter" {
-            self.next_mem_poll = Instant::now();
-            if value != "true" {
-                let _ = self.bar.evaluate_script("window.atom && atom.setMemory(null)");
-                self.close_memory();
-            }
-        }
-        if let Ok(s) = self.settings.read() {
-            if dark_changed {
-                // «Выкл» и «Где есть своя» применяются сразу, «Все сайты» — после перезапуска.
-                set_site_theme(&self.content, s.dark_mode());
-            }
-            let needed = pages::restart_needed(&s);
-            let _ = self.content.evaluate_script(&format!("window.atomRestartNeeded && atomRestartNeeded({needed})"));
-        }
-        if language_changed {
-            // Перерисовать панель и текущую страницу на новом языке.
-            let _ = self.bar.load_html(&pages::bar(&self.token, &self.language()));
-            let _ = self.content.reload();
+    // ───────────────────────── вкладки ─────────────────────────
+
+    fn index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    fn active_view(&self) -> Option<&WebView> {
+        self.tabs.iter().find(|t| t.id == self.active).and_then(|t| t.view.as_ref())
+    }
+
+    fn with_active_view(&self, f: impl FnOnce(&WebView)) {
+        if let Some(v) = self.active_view() {
+            f(v);
         }
     }
 
-    /// Ждём событий; пока включён счётчик памяти и окно открыто — просыпаемся
-    /// к следующему замеру. Свёрнутый Atom только ждёт (правило 3).
-    fn control_flow(&self) -> ControlFlow {
-        if self.mem_counter_on() && !self.hidden {
-            ControlFlow::WaitUntil(self.next_mem_poll)
+    /// Создаёт веб-панель вкладки.
+    fn build_view(&mut self, id: u64, url: &str, visible: bool) -> Option<WebView> {
+        let (w, h) = logical_size(&self.window);
+        let s = self.shared.settings();
+        let args = pages::STARTED_ARGS.get().cloned().unwrap_or_default();
+        let (shared, token) = (self.shared.clone(), self.token.clone());
+        let p = self.proxy.clone();
+        let (p_load, p_title, p_open, p_dl, p_done) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
+        let view = windows_options(WebViewBuilder::new_with_web_context(&mut self.context), &args, site_theme(s.dark_mode()))
+            .with_bounds(content_bounds(w, h))
+            .with_visible(visible)
+            .with_background_color((10, 10, 10, 255)) // без белой вспышки до загрузки
+            .with_custom_protocol("atom".into(), move |_id, req| pages::serve(&req, &token, &shared))
+            .with_url(url)
+            .with_initialization_script_for_main_only(pages::PAGE_SCRIPT, true)
+            .with_ipc_handler(move |req| {
+                // Адрес отправителя сообщает сам движок, сайт его подделать не может.
+                let trusted = req.uri().to_string().starts_with(pages::ORIGIN);
+                let _ = p.send_event(UserEvent::Message { from: Source::Tab(id), trusted, text: req.into_body() });
+            })
+            .with_on_page_load_handler(move |event, _| {
+                if let PageLoadEvent::Finished = event {
+                    let _ = p_load.send_event(UserEvent::PageLoaded(id));
+                }
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = p_title.send_event(UserEvent::Title(id, title));
+            })
+            .with_new_window_req_handler(move |url, _| {
+                let _ = p_open.send_event(UserEvent::OpenTab(url));
+                NewWindowResponse::Deny
+            })
+            .with_download_started_handler(move |url, path| {
+                let _ = p_dl.send_event(UserEvent::DownloadStarted(url, path.clone()));
+                true
+            })
+            .with_download_completed_handler(move |url, path, ok| {
+                let _ = p_done.send_event(UserEvent::DownloadFinished(url, path, ok));
+            })
+            .build_as_child(&self.window)
+            .ok()?;
+        Some(view)
+    }
+
+    /// Новая вкладка. `after_active` — открыть рядом с текущей (ссылки), иначе в конце.
+    fn new_tab(&mut self, url: &str, activate: bool, after_active: bool) -> u64 {
+        self.close_popup();
+        let id = self.next_id;
+        self.next_id += 1;
+        let view = self.build_view(id, url, false);
+        let mut tab = Tab::asleep(id, url, "");
+        tab.frame_id = view.as_ref().and_then(engine::main_frame_id);
+        if view.is_some() {
+            tab.stage = Stage::Hidden;
+            tab.next_check = Some(Instant::now() + sleep::FREEZE_AFTER);
+        }
+        tab.view = view;
+        let pos = match (after_active, self.index(self.active)) {
+            (true, Some(i)) => i + 1,
+            _ => self.tabs.len(),
+        };
+        self.tabs.insert(pos, tab);
+        if activate {
+            self.activate(id);
         } else {
-            ControlFlow::Wait
+            self.push_tabs();
+            self.save_session();
+        }
+        id
+    }
+
+    fn activate(&mut self, id: u64) {
+        let Some(idx) = self.index(id) else { return };
+        let now = Instant::now();
+        if self.active != id {
+            // Прошлая вкладка уходит на лестницу сна.
+            if let Some(prev) = self.tabs.iter_mut().find(|t| t.id == self.active) {
+                if let Some(v) = &prev.view {
+                    let _ = v.set_visible(false);
+                    prev.stage = Stage::Hidden;
+                    prev.hidden_at = now;
+                    prev.next_check = Some(now + sleep::FREEZE_AFTER);
+                }
+            }
+            self.active = id;
+        }
+        if self.tabs[idx].view.is_none() {
+            // Спящая вкладка просыпается: движок создаётся заново по сохранённому адресу.
+            let url = self.tabs[idx].url.clone();
+            let url = if url.is_empty() { pages::START_URL.to_string() } else { url };
+            let view = self.build_view(id, &url, true);
+            let tab = &mut self.tabs[idx];
+            tab.frame_id = view.as_ref().and_then(engine::main_frame_id);
+            tab.view = view;
+        } else if let Some(v) = &self.tabs[idx].view {
+            if self.tabs[idx].stage == Stage::Frozen {
+                engine::freeze(v, false);
+            }
+            let (w, h) = logical_size(&self.window);
+            let _ = v.set_bounds(content_bounds(w, h));
+            let _ = v.set_visible(true);
+        }
+        let tab = &mut self.tabs[idx];
+        tab.stage = if tab.view.is_some() { Stage::Active } else { Stage::Asleep };
+        tab.next_check = None;
+        if let Some(v) = &tab.view {
+            let _ = v.focus();
+        }
+        self.sync_address();
+        self.update_window_title();
+        self.push_tabs();
+        self.save_session();
+    }
+
+    fn close_tab(&mut self, id: u64) {
+        let Some(idx) = self.index(id) else { return };
+        self.close_popup();
+        let tab = self.tabs.remove(idx);
+        if !tab.url.is_empty() && !pages::is_internal(&tab.url) {
+            self.closed.push(SavedTab { url: tab.url.clone(), title: tab.title.clone() });
+            if self.closed.len() > MAX_CLOSED {
+                self.closed.remove(0);
+            }
+        }
+        drop(tab); // веб-панель уничтожается вместе с вкладкой
+        if self.tabs.is_empty() {
+            self.active = 0;
+            self.new_tab(pages::START_URL, true, false);
+            return;
+        }
+        if id == self.active {
+            self.active = 0;
+            let next = self.tabs[idx.min(self.tabs.len() - 1)].id;
+            self.activate(next);
+        } else {
+            self.push_tabs();
+            self.save_session();
         }
     }
+
+    /// «Усыпить» из окна памяти: выгрузить фоновую вкладку сразу.
+    fn sleep_tab(&mut self, id: u64) {
+        if id == self.active {
+            return;
+        }
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.view = None;
+            t.stage = Stage::Asleep;
+            t.next_check = None;
+            t.mem = 0;
+            t.audio = false;
+        }
+        self.push_tabs();
+        self.next_mem_poll = Instant::now() + Duration::from_millis(400);
+    }
+
+    /// Лестница сна: заморозить или выгрузить фоновые вкладки, когда пришло время.
+    fn tick_tabs(&mut self) {
+        let now = Instant::now();
+        let s = self.shared.settings();
+        let mut changed = false;
+        for t in &mut self.tabs {
+            if t.id == self.active {
+                continue;
+            }
+            let Some(when) = t.next_check else { continue };
+            if when > now {
+                continue;
+            }
+            let audio = t.view.as_ref().is_some_and(engine::playing_audio);
+            changed |= audio != t.audio;
+            t.audio = audio;
+            let mut step = sleep::next_step(t.stage, now - t.hidden_at, audio, s.keep_audio_awake, s.sleep_minutes);
+            if step == Step::Freeze {
+                if let Some(v) = &t.view {
+                    engine::freeze(v, true);
+                }
+                t.stage = Stage::Frozen;
+                step = sleep::next_step(t.stage, now - t.hidden_at, audio, s.keep_audio_awake, s.sleep_minutes);
+            }
+            match step {
+                Step::Unload => {
+                    t.view = None;
+                    t.stage = Stage::Asleep;
+                    t.next_check = None;
+                    t.mem = 0;
+                    changed = true;
+                }
+                Step::Wait(d) => t.next_check = d.map(|d| now + d),
+                Step::Freeze => t.next_check = Some(now + sleep::FREEZE_AFTER),
+            }
+        }
+        if changed {
+            self.push_tabs();
+        }
+    }
+
+    fn navigate_active(&mut self, url: &str) {
+        if self.active_view().is_some() {
+            self.with_active_view(|v| {
+                let _ = v.load_url(url);
+                let _ = v.focus();
+            });
+        } else {
+            self.new_tab(url, true, false);
+        }
+    }
+
+    /// Открыть внутреннюю страницу: если уже открыта во вкладке — перейти туда и обновить.
+    fn open_internal(&mut self, url: &str) {
+        self.close_popup();
+        if let Some(id) = self.tabs.iter().find(|t| t.url.starts_with(url)).map(|t| t.id) {
+            self.activate(id);
+            self.with_active_view(|v| {
+                let _ = v.reload();
+            });
+        } else {
+            self.new_tab(url, true, true);
+        }
+    }
+
+    /// Адрес сменился: перезагрузка страницы или переход внутри одностраничного сайта.
+    fn on_page_changed(&mut self, id: u64) {
+        let Some(idx) = self.index(id) else { return };
+        let Some(url) = self.tabs[idx].view.as_ref().and_then(|v| v.url().ok()) else { return };
+        let tab = &mut self.tabs[idx];
+        tab.url = url.clone();
+        if !pages::is_internal(&url) && tab.history_url != url {
+            let title = if tab.title_url == url { tab.title.clone() } else { String::new() };
+            if let Ok(mut h) = self.shared.history.lock() {
+                tab.history_id = h.add(&url, &title, store::now());
+                tab.history_url = url.clone();
+            }
+        }
+        if id == self.active {
+            self.sync_address();
+            self.update_window_title();
+        }
+        self.push_tabs();
+        self.save_session();
+    }
+
+    fn on_title(&mut self, id: u64, title: String) {
+        let Some(idx) = self.index(id) else { return };
+        let url = self.tabs[idx].view.as_ref().and_then(|v| v.url().ok()).unwrap_or_default();
+        let tab = &mut self.tabs[idx];
+        tab.title = title.trim().to_string();
+        tab.title_url = url.clone();
+        if let (Some(hid), true) = (tab.history_id, tab.history_url == url) {
+            if let Ok(mut h) = self.shared.history.lock() {
+                h.set_title(hid, &tab.title);
+            }
+        }
+        if id == self.active {
+            self.update_window_title();
+        }
+        self.push_tabs();
+    }
+
+    /// Заголовок для полосы вкладок: у стартовой и приветствия — «Новая вкладка».
+    fn tab_title(t: &Tab) -> String {
+        if t.url.is_empty() || t.url.starts_with(pages::START_URL) || t.url.starts_with(pages::WELCOME_URL) || t.title == "Atom" {
+            String::new()
+        } else if t.title.is_empty() {
+            pages::display_url(&t.url).to_string()
+        } else {
+            t.title.clone()
+        }
+    }
+
+    fn tab_letter(t: &Tab) -> String {
+        if pages::is_internal(&t.url) {
+            return if t.url.starts_with(pages::START_URL) { "+".into() } else { "A".into() };
+        }
+        let host = t.url.split("://").nth(1).unwrap_or(&t.url).trim_start_matches("www.");
+        host.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into())
+    }
+
+    fn push_tabs(&self) {
+        let list: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "title": Self::tab_title(t),
+                    "letter": Self::tab_letter(t),
+                    "active": t.id == self.active,
+                    "asleep": t.stage == Stage::Asleep,
+                    "audio": t.audio,
+                })
+            })
+            .collect();
+        let _ = self.bar.evaluate_script(&format!("window.atom && atom.setTabs({})", pages::script_json(&serde_json::Value::Array(list))));
+    }
+
+    fn update_window_title(&self) {
+        let title = self.tabs.iter().find(|t| t.id == self.active).map(Self::tab_title).unwrap_or_default();
+        if title.is_empty() {
+            self.window.set_title("Atom");
+        } else {
+            self.window.set_title(&format!("{title} — Atom"));
+        }
+    }
+
+    /// Адресная строка и звезда показывают то, что на самом деле открыто в движке.
+    fn sync_address(&self) {
+        let url = self.active_view().and_then(|v| v.url().ok()).unwrap_or_else(|| {
+            self.tabs.iter().find(|t| t.id == self.active).map(|t| t.url.clone()).unwrap_or_default()
+        });
+        let shown = pages::display_url(&url);
+        let star = if shown.is_empty() {
+            "null".to_string()
+        } else {
+            self.shared.bookmarks.lock().map(|b| b.contains(&url)).unwrap_or(false).to_string()
+        };
+        let arg = serde_json::to_string(shown).unwrap_or_else(|_| "\"\"".into());
+        let _ = self.bar.evaluate_script(&format!("window.atom && (atom.setAddress({arg}), atom.setStar({star}))"));
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let Some(t) = self.tabs.iter().find(|t| t.id == self.active) else { return };
+        let url = t.view.as_ref().and_then(|v| v.url().ok()).unwrap_or_else(|| t.url.clone());
+        if pages::is_internal(&url) {
+            return;
+        }
+        let title = Self::tab_title(t);
+        if let Ok(mut b) = self.shared.bookmarks.lock() {
+            b.toggle(&url, &title, store::now());
+        }
+        self.sync_address();
+    }
+
+    fn focus_address(&self) {
+        let _ = self.bar.focus();
+        let _ = self.bar.evaluate_script("window.atom && atom.focus()");
+    }
+
+    // ───────────────────────── окно ─────────────────────────
+
+    fn on_resize(&mut self) {
+        self.close_popup();
+        // Свёрнутое окно: прячем всё, движок отдаёт лишнюю память и замораживает
+        // страницу. Страница со звуком продолжает играть (правило 3).
+        let minimized = self.window.is_minimized();
+        if minimized != self.hidden {
+            self.hidden = minimized;
+            let _ = self.bar.set_visible(!minimized);
+            engine::freeze(&self.bar, minimized);
+            if let Some(v) = self.active_view() {
+                let _ = v.set_visible(!minimized);
+                engine::freeze(v, minimized);
+            }
+            if !minimized {
+                self.next_mem_poll = Instant::now();
+            }
+        }
+        if !minimized {
+            let (w, h) = logical_size(&self.window);
+            let _ = self.bar.set_bounds(bar_bounds(w));
+            if let Some(v) = self.active_view() {
+                let _ = v.set_bounds(content_bounds(w, h));
+            }
+            self.remember_window();
+        }
+    }
+
+    fn remember_window(&mut self) {
+        if self.window.is_minimized() {
+            return;
+        }
+        let maximized = self.window.is_maximized();
+        if maximized {
+            if let Some(w) = &mut self.last_window {
+                w.maximized = true;
+            }
+            return;
+        }
+        let Ok(pos) = self.window.outer_position() else { return };
+        let size = self.window.inner_size();
+        self.last_window = Some(SavedWindow { x: pos.x, y: pos.y, width: size.width, height: size.height, maximized: false });
+    }
+
+    fn save_session(&self) {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let url = if t.url.starts_with(pages::START_URL) || t.url.starts_with(pages::WELCOME_URL) { String::new() } else { t.url.clone() };
+                SavedTab { url, title: Self::tab_title(t) }
+            })
+            .collect();
+        let session = Session { tabs, active: self.index(self.active).unwrap_or(0), window: self.last_window };
+        let _ = store::save_json(&Settings::dir().join("session.json"), &session);
+    }
+
+    // ───────────────────────── память ─────────────────────────
 
     fn mem_counter_on(&self) -> bool {
-        self.settings.read().map(|s| s.mem_counter).unwrap_or(false)
+        self.shared.settings.read().map(|s| s.mem_counter).unwrap_or(false)
     }
 
     fn poll_memory(&mut self) {
-        let interval = if self.mem_popup.is_some() { 1 } else { 5 };
-        self.next_mem_poll = Instant::now() + Duration::from_secs(interval);
-        if !self.mem_counter_on() {
+        let memory_open = matches!(self.popup, Some((PopupKind::Memory, _)));
+        self.next_mem_poll = Instant::now() + if memory_open { MEM_POLL_OPEN } else { MEM_POLL };
+        if !self.mem_counter_on() && !memory_open {
             let _ = self.bar.evaluate_script("window.atom && atom.setMemory(null)");
             return;
         }
-        let Some(usage) = memory::sample(&self.content) else { return };
-        let total = memory::mb(usage.total());
-        let _ = self.bar.evaluate_script(&format!("window.atom && atom.setMemory({total})"));
-        if let Some(popup) = &self.mem_popup {
-            let data = serde_json::json!({
-                "total": memory::mb(usage.total()),
-                "app": memory::mb(usage.app),
-                "pages": memory::mb(usage.pages),
-                "engine": memory::mb(usage.engine),
+        if let Some(usage) = memory::sample(&self.bar) {
+            let _ = self.bar.evaluate_script(&format!("window.atom && atom.setMemory({})", memory::mb(usage.total())));
+        }
+        // Звук на вкладках — для значка в полосе вкладок.
+        let mut changed = false;
+        for t in &mut self.tabs {
+            let audio = t.view.as_ref().is_some_and(engine::playing_audio);
+            changed |= audio != t.audio;
+            t.audio = audio;
+        }
+        if changed {
+            self.push_tabs();
+        }
+        if memory_open {
+            let proxy = self.proxy.clone();
+            engine::frame_memory(&self.bar, move |frames, other| {
+                let _ = proxy.send_event(UserEvent::MemoryDetail(frames, other));
             });
-            let _ = popup.evaluate_script(&format!("window.atomMemory && atomMemory({data})"));
         }
     }
 
-    /// Окно памяти поверх страницы, под капсулой счётчика.
-    fn open_memory(&mut self) {
+    /// Окно памяти: строка на каждую вкладку с памятью её процессов.
+    fn on_memory_detail(&mut self, frames: Vec<(u32, u64)>, other: u64) {
+        let mut assigned = 0u64;
+        let mut bar_mem = 0u64;
+        for t in &mut self.tabs {
+            t.mem = 0;
+        }
+        for (frame, bytes) in &frames {
+            if Some(*frame) == self.bar_frame {
+                bar_mem += bytes;
+                assigned += bytes;
+            } else if let Some(t) = self.tabs.iter_mut().find(|t| t.view.is_some() && t.frame_id == Some(*frame)) {
+                t.mem += bytes;
+                assigned += bytes;
+            }
+        }
+        let unassigned: u64 = frames.iter().map(|(_, b)| b).sum::<u64>() - assigned;
+        let app = memory::private_working_set(std::process::id()) + bar_mem;
+        let engine_mem = other + unassigned;
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "title": Self::tab_title(t),
+                    "letter": Self::tab_letter(t),
+                    "mb": memory::mb(t.mem),
+                    "asleep": t.stage == Stage::Asleep,
+                    "active": t.id == self.active,
+                })
+            })
+            .collect();
+        let total = app + engine_mem + self.tabs.iter().map(|t| t.mem).sum::<u64>();
+        let data = serde_json::json!({ "total": memory::mb(total), "app": memory::mb(app), "engine": memory::mb(engine_mem), "tabs": tabs });
+        let rows = self.tabs.len() + 2;
+        if let Some((PopupKind::Memory, popup)) = &self.popup {
+            let _ = popup.evaluate_script(&format!("window.atomMemory && atomMemory({})", pages::script_json(&data)));
+            let (w, _) = logical_size(&self.window);
+            let _ = popup.set_bounds(popup_bounds(w, PopupKind::Memory, rows));
+        }
+    }
+
+    // ───────────────────────── всплывающие окна ─────────────────────────
+
+    fn toggle_popup(&mut self, kind: PopupKind) {
+        let same = matches!(&self.popup, Some((k, _)) if *k == kind);
+        self.close_popup();
+        if same {
+            return;
+        }
         let (w, _) = logical_size(&self.window);
-        let (pw, ph) = (340.0, 300.0);
-        let bounds = Rect {
-            position: LogicalPosition::new((w - pw - 12.0).max(0.0), BAR_HEIGHT + 6.0).into(),
-            size: ViewSize::new(pw, ph).into(),
+        let lang = self.language();
+        let html = match kind {
+            PopupKind::Memory => pages::memory(&self.token, &lang),
+            PopupKind::Menu => pages::menu(&self.token, &lang),
         };
-        let proxy = self.proxy.clone();
-        let html = pages::memory(&self.token, &self.language());
         let args = pages::STARTED_ARGS.get().cloned().unwrap_or_default();
+        let proxy = self.proxy.clone();
+        let rows = self.tabs.len() + 2;
         let popup = windows_options(WebViewBuilder::new_with_web_context(&mut self.context), &args, Theme::Dark)
-        .with_bounds(bounds)
-        .with_html(html)
-        .with_background_color((10, 10, 10, 255))
-        .with_ipc_handler(move |req| {
-            let _ = proxy.send_event(UserEvent::Message { trusted: true, text: req.into_body() });
-        })
-        .build_as_child(&self.window);
+            .with_bounds(popup_bounds(w, kind, rows))
+            .with_html(html)
+            .with_background_color((10, 10, 10, 255))
+            .with_ipc_handler(move |req| {
+                let _ = proxy.send_event(UserEvent::Message { from: Source::Popup, trusted: true, text: req.into_body() });
+            })
+            .build_as_child(&self.window);
         if let Ok(popup) = popup {
             let _ = popup.focus();
-            self.mem_popup = Some(popup);
-            let _ = self.bar.evaluate_script("window.atom && atom.setMemoryOpen(true)");
+            self.popup = Some((kind, popup));
+            let js = match kind {
+                PopupKind::Memory => "atom.setMemoryOpen(true)",
+                PopupKind::Menu => "atom.setMenuOpen(true)",
+            };
+            let _ = self.bar.evaluate_script(&format!("window.atom && {js}"));
+            if kind == PopupKind::Memory {
+                self.next_mem_poll = Instant::now();
+            }
         }
     }
 
-    fn close_memory(&mut self) {
-        if self.mem_popup.take().is_some() {
-            let _ = self.bar.evaluate_script("window.atom && atom.setMemoryOpen(false)");
-            let _ = self.content.focus();
+    fn close_popup(&mut self) {
+        if self.popup.take().is_some() {
+            let _ = self.bar.evaluate_script("window.atom && (atom.setMemoryOpen(false), atom.setMenuOpen(false))");
+            self.with_active_view(|v| {
+                let _ = v.focus();
+            });
         }
     }
+
+    // ───────────────────────── загрузки ─────────────────────────
+
+    fn on_download_started(&mut self, url: String, path: PathBuf) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| url.rsplit('/').next().unwrap_or("download").to_string());
+        let item = Download {
+            id: self.next_download_id,
+            url,
+            path: path.to_string_lossy().into_owned(),
+            name,
+            state: "progress",
+            time: store::now(),
+        };
+        self.next_download_id += 1;
+        if let Ok(mut d) = self.shared.downloads.lock() {
+            d.push(item);
+        }
+        self.push_downloads();
+        self.refresh_internal(pages::DOWNLOADS_URL);
+    }
+
+    fn on_download_finished(&mut self, url: String, path: Option<PathBuf>, ok: bool) {
+        if let Ok(mut d) = self.shared.downloads.lock() {
+            if let Some(item) = d.iter_mut().rev().find(|i| i.url == url && i.state == "progress") {
+                item.state = if ok { "done" } else { "failed" };
+                if let Some(p) = path {
+                    item.path = p.to_string_lossy().into_owned();
+                    if let Some(n) = p.file_name() {
+                        item.name = n.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+        self.push_downloads();
+        self.refresh_internal(pages::DOWNLOADS_URL);
+    }
+
+    fn push_downloads(&self) {
+        let (active, total) = self
+            .shared
+            .downloads
+            .lock()
+            .map(|d| (d.iter().filter(|i| i.state == "progress").count(), d.len()))
+            .unwrap_or((0, 0));
+        let _ = self.bar.evaluate_script(&format!("window.atom && atom.setDownloads({active}, {total})"));
+    }
+
+    fn open_download(&self, id: u64, show_in_folder: bool) {
+        let Some(path) = self.shared.downloads.lock().ok().and_then(|d| d.iter().find(|i| i.id == id && i.state == "done").map(|i| i.path.clone())) else {
+            return;
+        };
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if show_in_folder {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.raw_arg(format!("/select,\"{path}\""));
+            }
+        } else {
+            cmd.arg(&path);
+        }
+        let _ = cmd.spawn();
+    }
+
+    /// Обновить внутреннюю страницу, если она открыта (например, список загрузок).
+    fn refresh_internal(&self, url: &str) {
+        for t in &self.tabs {
+            if t.url.starts_with(url) {
+                if let Some(v) = &t.view {
+                    let _ = v.reload();
+                }
+            }
+        }
+    }
+
+    // ───────────────────────── настройки ─────────────────────────
 
     fn language(&self) -> String {
-        self.settings.read().map(|s| s.ui_language().to_string()).unwrap_or_default()
+        self.shared.settings().ui_language().to_string()
     }
+
+    fn update_settings(&self, f: impl FnOnce(&mut Settings)) {
+        if let Ok(mut s) = self.shared.settings.write() {
+            f(&mut s);
+            let _ = s.save();
+        }
+    }
+
+    /// Изменение настройки со страницы настроек: `ключ=значение`.
+    fn set_option(&mut self, arg: &str) {
+        let (key, value) = arg.split_once('=').unwrap_or((arg, ""));
+        let on = value == "true";
+        let mut known = true;
+        self.update_settings(|s| match key {
+            "engine" => s.search_engine = SearchEngine::from_id(value).or(s.search_engine),
+            "language" => s.language = matches!(value, "ru" | "uk" | "en").then(|| value.to_string()),
+            "startup" => s.startup = if value == "new" { "new".into() } else { "restore".into() },
+            "dark_sites" if matches!(value, "off" | "native" | "all") => s.dark_sites = value.to_string(),
+            "no_autoplay" => s.no_autoplay = on,
+            "reduce_motion" => s.reduce_motion = on,
+            "mem_counter" => s.mem_counter = on,
+            "auto_update" => s.auto_update = on,
+            "keep_audio_awake" => s.keep_audio_awake = on,
+            "save_passwords" => s.save_passwords = on,
+            "autofill" => s.autofill = on,
+            "sleep_minutes" => s.sleep_minutes = value.parse().ok().filter(|m| [0, 1, 5, 15, 30].contains(m)).unwrap_or(s.sleep_minutes),
+            "history_days" => s.history_days = value.parse().ok().filter(|d| [0, 30, 90].contains(d)).unwrap_or(s.history_days),
+            _ => known = false,
+        });
+        if !known {
+            return;
+        }
+        let s = self.shared.settings();
+        match key {
+            "language" => {
+                // Перерисовать панель и открытые внутренние страницы на новом языке.
+                let _ = self.bar.load_html(&pages::bar(&self.token, s.ui_language()));
+                for t in &self.tabs {
+                    if pages::is_internal(&t.url) {
+                        if let Some(v) = &t.view {
+                            let _ = v.reload();
+                        }
+                    }
+                }
+            }
+            "dark_sites" => {
+                // «Выкл» и «Где есть своя» применяются сразу, «Все сайты» — после перезапуска.
+                for t in &self.tabs {
+                    if let Some(v) = &t.view {
+                        set_site_theme(v, s.dark_mode());
+                    }
+                }
+            }
+            "save_passwords" | "autofill" => engine::configure_profile(&self.bar, s.save_passwords, s.autofill),
+            "mem_counter" => {
+                self.next_mem_poll = Instant::now();
+                if !on {
+                    let _ = self.bar.evaluate_script("window.atom && atom.setMemory(null)");
+                    self.close_popup();
+                }
+            }
+            "sleep_minutes" | "keep_audio_awake" => {
+                // Пересчитать расписание сна фоновых вкладок по новым правилам.
+                let now = Instant::now();
+                for t in &mut self.tabs {
+                    if t.id != self.active && t.view.is_some() {
+                        t.next_check = Some(now);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let needed = pages::restart_needed(&s);
+        self.with_active_view(|v| {
+            let _ = v.evaluate_script(&format!("window.atomRestartNeeded && atomRestartNeeded({needed})"));
+        });
+    }
+
+    // ───────────────────────── обновления ─────────────────────────
 
     /// Проверка обновлений в отдельном потоке: при запуске или по кнопке в настройках.
     fn check_updates(&self, manual: bool) {
@@ -440,9 +1183,8 @@ impl App {
     }
 
     fn on_update_checked(&mut self, checked: Option<u64>, found: Option<updater::Found>, manual: bool) {
-        if let (Some(time), Ok(mut s)) = (checked, self.settings.write()) {
-            s.last_update_check = time;
-            let _ = s.save();
+        if let Some(time) = checked {
+            self.update_settings(|s| s.last_update_check = time);
         }
         let (kind, version) = match (&checked, &found) {
             (None, _) => ("error", String::new()),
@@ -452,9 +1194,9 @@ impl App {
         };
         if manual {
             let v = serde_json::to_string(&version).unwrap_or_else(|_| "\"\"".into());
-            let _ = self
-                .content
-                .evaluate_script(&format!("window.atomUpdateStatus && atomUpdateStatus('{kind}', {v})"));
+            self.with_active_view(|view| {
+                let _ = view.evaluate_script(&format!("window.atomUpdateStatus && atomUpdateStatus('{kind}', {v})"));
+            });
         }
         if found.is_some() {
             self.update = found;
@@ -471,70 +1213,7 @@ impl App {
         let version = serde_json::to_string(version).unwrap_or_else(|_| "\"\"".into());
         let _ = self.bar.evaluate_script(&format!("window.atom && atom.showUpdate({version}, {ready})"));
     }
-
-    /// Адресная строка показывает то, что на самом деле открыто в движке.
-    fn sync_address(&self) {
-        let url = self.content.url().unwrap_or_default();
-        let arg = serde_json::to_string(pages::display_url(&url)).unwrap_or_else(|_| "\"\"".into());
-        let _ = self.bar.evaluate_script(&format!("window.atom && atom.setAddress({arg})"));
-    }
-
-    fn on_title(&self, title: &str) {
-        let title = title.trim();
-        let url = self.content.url().unwrap_or_default();
-        if title.is_empty() || title == "Atom" || pages::display_url(&url).is_empty() {
-            self.window.set_title("Atom");
-        } else {
-            self.window.set_title(&format!("{title} — Atom"));
-        }
-    }
-
-    fn open_here(&self, url: &str) {
-        // Только обычные сайты: никаких javascript:, file: и прочих схем из чужих окон.
-        if url.starts_with("https://") || url.starts_with("http://") {
-            let _ = self.content.load_url(url);
-        }
-    }
-
-    fn go_home(&self) {
-        let _ = self.content.load_url(pages::START_URL);
-    }
-
-    fn focus_address(&self) {
-        let _ = self.bar.focus();
-        let _ = self.bar.evaluate_script("window.atom && atom.focus()");
-    }
 }
-
-/// Фоновый режим для свёрнутого окна (правило 3):
-/// - движок отдаёт лишнюю память (MemoryUsageLevel::Low);
-/// - страница замораживается целиком: скрипты и таймеры стоят, процессор 0%.
-///   Движок сам не замораживает страницу, которая играет звук, поэтому музыка в фоне
-///   продолжает играть. При разворачивании окна всё возвращается как было.
-#[cfg(windows)]
-fn background_mode(views: &[&WebView], background: bool) {
-    use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
-    use windows_core::Interface;
-    use wry::{MemoryUsageLevel, WebViewExtWindows};
-
-    for view in views {
-        let level = if background { MemoryUsageLevel::Low } else { MemoryUsageLevel::Normal };
-        let _ = view.set_memory_usage_level(level);
-        if let Ok(core) = view.webview().cast::<ICoreWebView2_3>() {
-            unsafe {
-                if background {
-                    let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
-                    let _ = core.TrySuspend(&done);
-                } else {
-                    let _ = core.Resume();
-                }
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn background_mode(_views: &[&WebView], _background: bool) {}
 
 /// Тема для сайтов: тёмная сообщает сайтам «пользователь хочет тёмное», и те, у кого
 /// есть своя тёмная тема, включают её сами. Заодно тёмные полосы прокрутки и меню.
@@ -555,9 +1234,8 @@ fn set_site_theme(view: &WebView, dark_mode: &str) {
 #[cfg(not(windows))]
 fn set_site_theme(_view: &WebView, _dark_mode: &str) {}
 
-/// Настройки, которые есть только в Windows: аргументы движка (эконом-режим, тёмные
-/// сайты), тема и тонкие полосы прокрутки поверх страницы. У обеих веб-панелей
-/// аргументы одинаковые: у них общая папка данных.
+/// Аргументы движка (эконом-режим, тёмные сайты), тема и тонкие полосы прокрутки.
+/// У всех веб-панелей аргументы одинаковые: у них общая папка данных.
 #[cfg(windows)]
 fn windows_options<'a>(builder: WebViewBuilder<'a>, args: &str, theme: Theme) -> WebViewBuilder<'a> {
     use wry::{ScrollBarStyle, WebViewBuilderExtWindows};
@@ -591,15 +1269,24 @@ fn logical_size(window: &Window) -> (f64, f64) {
 }
 
 fn bar_bounds(width: f64) -> Rect {
-    Rect {
-        position: LogicalPosition::new(0.0, 0.0).into(),
-        size: ViewSize::new(width, BAR_HEIGHT).into(),
-    }
+    Rect { position: LogicalPosition::new(0.0, 0.0).into(), size: ViewSize::new(width, BAR_HEIGHT).into() }
 }
 
 fn content_bounds(width: f64, height: f64) -> Rect {
     Rect {
         position: LogicalPosition::new(0.0, BAR_HEIGHT).into(),
         size: ViewSize::new(width, (height - BAR_HEIGHT).max(0.0)).into(),
+    }
+}
+
+/// Всплывающее окно под правым краем панели.
+fn popup_bounds(width: f64, kind: PopupKind, rows: usize) -> Rect {
+    let (w, h) = match kind {
+        PopupKind::Memory => (360.0, (126.0 + 37.0 * rows as f64).clamp(230.0, 560.0)),
+        PopupKind::Menu => (290.0, 318.0),
+    };
+    Rect {
+        position: LogicalPosition::new((width - w - 12.0).max(0.0), BAR_HEIGHT + 6.0).into(),
+        size: ViewSize::new(w, h).into(),
     }
 }

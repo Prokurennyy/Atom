@@ -64,9 +64,14 @@ pub fn sample(_view: &WebView) -> Option<Usage> {
     None
 }
 
+#[cfg(not(windows))]
+pub fn private_working_set(_pid: u32) -> u64 {
+    0
+}
+
 /// «Память (частный рабочий набор)» процесса, как в Диспетчере задач.
 #[cfg(windows)]
-fn private_working_set(pid: u32) -> u64 {
+pub fn private_working_set(pid: u32) -> u64 {
     use windows_sys::Win32::{
         Foundation::CloseHandle,
         System::{

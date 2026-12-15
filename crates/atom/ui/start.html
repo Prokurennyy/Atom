@@ -19,6 +19,15 @@
     font: inherit; font-size: 15px; }
   input::placeholder { color: #8a8a8a; }
   p { margin: 0; color: #8a8a8a; font-size: 12.5px; }
+  .tiles { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; max-width: 640px; }
+  .tile { width: 132px; box-sizing: border-box; padding: 16px 10px 12px; border-radius: 22px; background: #111; border: 1px solid #222; color: #f2f2f2;
+    text-decoration: none; display: flex; flex-direction: column; align-items: center; gap: 10px; font-size: 12.5px;
+    transition: transform .28s cubic-bezier(.34,1.7,.5,1), background .15s; }
+  .tile:hover { background: #181818; }
+  .tile:active { transform: scale(.94); }
+  .tile b { width: 40px; height: 40px; border-radius: 999px; background: linear-gradient(180deg, #fff, #dcdcdc); color: #000; display: flex;
+    align-items: center; justify-content: center; font-size: 16px; }
+  .tile span { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 </style>
 </head>
 <body>
@@ -31,11 +40,13 @@
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#9a9a9a" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
     <input id="q" type="text" spellcheck="false" autocomplete="off" autofocus>
   </label>
+  <div class="tiles" id="tiles"></div>
   <p id="engine"></p>
 </main>
 <script>
   const TOKEN = '__ATOM_TOKEN__';
-  const ENGINE = '__ATOM_ENGINE__';
+  const STATE = __ATOM_STATE__;
+  const ENGINE = STATE.engine;
   const DICT = {
     ru: { q: 'Поиск или адрес сайта', engine: 'Поиск: ' },
     uk: { q: 'Пошук або адреса сайту', engine: 'Пошук: ' },
@@ -45,6 +56,14 @@
   const q = document.getElementById('q');
   q.placeholder = L.q;
   document.getElementById('engine').textContent = L.engine + ENGINE;
+  const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (_) { return u; } };
+  for (const t of STATE.tiles) {
+    const a = document.createElement('a'); a.className = 'tile'; a.href = t.url; a.title = t.url;
+    const b = document.createElement('b'); b.textContent = (host(t.url)[0] || '?').toUpperCase();
+    const s = document.createElement('span'); s.textContent = t.title || host(t.url);
+    a.append(b, s); document.getElementById('tiles').appendChild(a);
+  }
+  document.title = 'Atom';
   q.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && q.value.trim()) window.ipc.postMessage(TOKEN + '|go|' + q.value);
   });

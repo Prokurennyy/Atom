@@ -49,6 +49,18 @@ pub struct Settings {
     pub reduce_motion: bool,
     /// Счётчик памяти на панели (опрос раз в 5 секунд, только при открытом окне).
     pub mem_counter: bool,
+    /// Через сколько минут фоновая вкладка выгружается полностью. 0 — никогда.
+    pub sleep_minutes: u32,
+    /// Не усыплять вкладки, которые играют звук.
+    pub keep_audio_awake: bool,
+    /// При запуске: `restore` — вкладки прошлого сеанса, `new` — новая вкладка.
+    pub startup: String,
+    /// Сколько дней хранить историю. 0 — всегда.
+    pub history_days: u32,
+    /// Предлагать сохранять пароли (встроенный менеджер паролей движка).
+    pub save_passwords: bool,
+    /// Автозаполнение форм (адреса, имена).
+    pub autofill: bool,
     /// Проверять обновления при запуске (не чаще раза в сутки).
     pub auto_update: bool,
     /// Когда последний раз проверяли обновления (секунды Unix).
@@ -64,6 +76,12 @@ impl Default for Settings {
             no_autoplay: true,
             reduce_motion: false,
             mem_counter: true,
+            sleep_minutes: 5,
+            keep_audio_awake: true,
+            startup: "restore".into(),
+            history_days: 90,
+            save_passwords: true,
+            autofill: true,
             auto_update: true,
             last_update_check: 0,
         }
@@ -82,6 +100,10 @@ impl Settings {
             Some(l @ ("ru" | "uk" | "en")) => l,
             _ => "",
         }
+    }
+
+    pub fn restore_session(&self) -> bool {
+        self.startup != "new"
     }
 
     /// Режим тёмных сайтов с проверкой значения.

@@ -1,0 +1,73 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Atom</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; background: #0a0a0a; color: #f2f2f2; font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 820px; margin: 0 auto; padding: 36px 24px 48px; display: flex; flex-direction: column; gap: 16px; }
+  h1 { margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -0.3px; }
+  .card { background: #111; border: 1px solid #222; border-radius: 24px; padding: 6px 0; box-shadow: inset 0 1px 0 rgba(255,255,255,.05); }
+  .item { display: flex; align-items: center; gap: 14px; margin: 0 6px; padding: 12px 16px; border-radius: 16px; }
+  .item:hover { background: #171717; }
+  .ext { width: 38px; height: 38px; flex-shrink: 0; border-radius: 999px; background: #1f1f1f; box-shadow: inset 0 1px 0 rgba(255,255,255,.08);
+    display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; color: #e6e6e6; }
+  .info { flex: 1; min-width: 0; }
+  .name { font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta { font-size: 12px; color: #9a9a9a; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item.failed .name { color: #8a8a8a; text-decoration: line-through; }
+  .pill { flex-shrink: 0; border: 1px solid #3a3a3a; background: transparent; color: #e6e6e6; border-radius: 999px; font: inherit; font-size: 12px; padding: 6px 13px; cursor: pointer;
+    transition: transform .28s cubic-bezier(.34,1.7,.5,1); }
+  .pill:hover { background: #fff; color: #000; }
+  .pill:active { transform: scale(.92); }
+  .empty { color: #8a8a8a; text-align: center; padding: 40px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="h"></h1>
+  <div id="list"></div>
+</main>
+<script>
+  const TOKEN = '__ATOM_TOKEN__';
+  const STATE = __ATOM_STATE__;
+  const send = (cmd, arg = '') => window.ipc.postMessage(TOKEN + '|' + cmd + '|' + arg);
+  const LANG = ('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2);
+  const L = ({
+    ru: { h: 'Загрузки', empty: 'Загрузок пока нет', open: 'Открыть', folder: 'Показать в папке', progress: 'Загружается…', failed: 'Не удалось загрузить' },
+    uk: { h: 'Завантаження', empty: 'Завантажень поки немає', open: 'Відкрити', folder: 'Показати в теці', progress: 'Завантажується…', failed: 'Не вдалося завантажити' },
+    en: { h: 'Downloads', empty: 'No downloads yet', open: 'Open', folder: 'Show in folder', progress: 'Downloading…', failed: 'Download failed' }
+  })[LANG] || { h: 'Downloads', empty: 'No downloads yet', open: 'Open', folder: 'Show in folder', progress: 'Downloading…', failed: 'Download failed' };
+  const locale = { ru: 'ru-RU', uk: 'uk-UA' }[LANG] || 'en-US';
+  document.title = L.h + ' — Atom';
+  document.getElementById('h').textContent = L.h;
+  const list = document.getElementById('list');
+  const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (_) { return ''; } };
+  const items = [...STATE.items].reverse();
+  if (!items.length) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = L.empty; list.appendChild(e); }
+  else {
+    const card = document.createElement('div'); card.className = 'card'; list.appendChild(card);
+    for (const d of items) {
+      const it = document.createElement('div'); it.className = 'item ' + d.state;
+      const ext = document.createElement('span'); ext.className = 'ext'; ext.textContent = (d.name.split('.').pop() || '?').slice(0, 4).toUpperCase();
+      const info = document.createElement('div'); info.className = 'info';
+      const name = document.createElement('div'); name.className = 'name'; name.textContent = d.name;
+      const meta = document.createElement('div'); meta.className = 'meta';
+      const when = new Date(d.time * 1000).toLocaleString(locale, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+      meta.textContent = d.state === 'progress' ? L.progress : d.state === 'failed' ? L.failed : [host(d.url), when].filter(Boolean).join(' · ');
+      info.append(name, meta);
+      it.append(ext, info);
+      if (d.state === 'done') {
+        for (const [cmd, text] of [['download_open', L.open], ['download_show', L.folder]]) {
+          const b = document.createElement('button'); b.className = 'pill'; b.textContent = text;
+          b.addEventListener('click', () => send(cmd, d.id));
+          it.appendChild(b);
+        }
+      }
+      card.appendChild(it);
+    }
+  }
+</script>
+</body>
+</html>

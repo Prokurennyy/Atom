@@ -1,6 +1,11 @@
 //! Логика Atom, которая не зависит от окна и движка страниц.
 //! Её можно собрать и прогнать тестами на любой системе.
 
+pub mod bookmarks;
+pub mod history;
 pub mod omnibox;
+pub mod session;
+pub mod sleep;
+pub mod store;
 pub mod settings;
 pub mod update;

@@ -1,16 +1,20 @@
-//! Внутренние страницы Atom (приветствие, стартовая) и скрипт, который работает на сайтах.
+//! Внутренние страницы Atom и общие данные, которые они показывают.
 //!
-//! Внутренние страницы отдаются по собственному протоколу `atom`. В WebView2 он
-//! выглядит как адрес `https://atom.localhost/…`. Так у страниц есть настоящий адрес:
-//! работают «назад», «вперёд» и «обновить», а Rust по адресу отправителя отличает
-//! свои страницы от чужих сайтов.
+//! Страницы отдаются по собственному протоколу `atom`. В WebView2 он выглядит как
+//! адрес `https://atom.localhost/…`. Так у страниц есть настоящий адрес: работают
+//! «назад», «вперёд» и «обновить», а Rust по адресу отправителя отличает свои
+//! страницы от чужих сайтов.
 
-use atom_core::settings::{SearchEngine, Settings};
+use atom_core::{
+    bookmarks::Bookmarks,
+    history::History,
+    settings::{SearchEngine, Settings},
+};
+use serde::Serialize;
 use std::{
     borrow::Cow,
-    sync::OnceLock,
     hash::{BuildHasher, Hasher},
-    sync::RwLock,
+    sync::{Mutex, OnceLock, RwLock},
 };
 use wry::http::{header, Request, Response, StatusCode};
 
@@ -19,6 +23,45 @@ pub const ORIGIN: &str = "https://atom.localhost/";
 pub const START_URL: &str = "https://atom.localhost/start";
 pub const WELCOME_URL: &str = "https://atom.localhost/welcome";
 pub const SETTINGS_URL: &str = "https://atom.localhost/settings";
+pub const HISTORY_URL: &str = "https://atom.localhost/history";
+pub const BOOKMARKS_URL: &str = "https://atom.localhost/bookmarks";
+pub const DOWNLOADS_URL: &str = "https://atom.localhost/downloads";
+
+const BAR_HTML: &str = include_str!("../ui/bar.html");
+const WELCOME_HTML: &str = include_str!("../ui/welcome.html");
+const START_HTML: &str = include_str!("../ui/start.html");
+const SETTINGS_HTML: &str = include_str!("../ui/settings.html");
+const MEMORY_HTML: &str = include_str!("../ui/memory.html");
+const MENU_HTML: &str = include_str!("../ui/menu.html");
+const HISTORY_HTML: &str = include_str!("../ui/history.html");
+const BOOKMARKS_HTML: &str = include_str!("../ui/bookmarks.html");
+const DOWNLOADS_HTML: &str = include_str!("../ui/downloads.html");
+
+/// Загрузка в списке «Загрузки».
+#[derive(Debug, Clone, Serialize)]
+pub struct Download {
+    pub id: u64,
+    pub url: String,
+    pub path: String,
+    pub name: String,
+    /// `progress`, `done` или `failed`.
+    pub state: &'static str,
+    pub time: u64,
+}
+
+/// Данные, которые нужны и окну, и страницам (страницы отдаются из обработчика движка).
+pub struct Shared {
+    pub settings: RwLock<Settings>,
+    pub history: Mutex<History>,
+    pub bookmarks: Mutex<Bookmarks>,
+    pub downloads: Mutex<Vec<Download>>,
+}
+
+impl Shared {
+    pub fn settings(&self) -> Settings {
+        self.settings.read().map(|s| s.clone()).unwrap_or_default()
+    }
+}
 
 /// С какими аргументами движка запущен этот Atom. Если настройки требуют других —
 /// страница настроек предлагает перезапуск.
@@ -28,17 +71,10 @@ pub fn restart_needed(settings: &Settings) -> bool {
     STARTED_ARGS.get().is_some_and(|started| *started != settings.browser_args())
 }
 
-const BAR_HTML: &str = include_str!("../ui/bar.html");
-const WELCOME_HTML: &str = include_str!("../ui/welcome.html");
-const START_HTML: &str = include_str!("../ui/start.html");
-const SETTINGS_HTML: &str = include_str!("../ui/settings.html");
-const MEMORY_HTML: &str = include_str!("../ui/memory.html");
-
 /// Скрипт для каждой страницы (только главный кадр). Он ничего не делает, пока
 /// не случится событие, поэтому на работу сайта не влияет (правило 2).
-/// Отправляет только сигналы без данных: `!nav` — адрес сменился без перезагрузки
-/// (YouTube, Gmail и другие одностраничные сайты), `!key|…` — горячая клавиша.
-/// Адрес Rust берёт сам у движка, поэтому сайт не может подделать адресную строку.
+/// Отправляет только сигналы без данных: `!nav` — адрес сменился без перезагрузки,
+/// `!key|…` — горячая клавиша. Адрес Rust берёт сам у движка.
 pub const PAGE_SCRIPT: &str = r#"(() => {
   if (window.__atom) return;
   Object.defineProperty(window, '__atom', { value: true });
@@ -51,22 +87,48 @@ pub const PAGE_SCRIPT: &str = r#"(() => {
   addEventListener('hashchange', () => ping('!nav'));
   addEventListener('keydown', (e) => {
     const key = e.key.toLowerCase();
-    let action = '';
-    if ((e.ctrlKey && key === 'l') || (e.altKey && key === 'd') || key === 'f6') action = 'focus';
-    else if (e.altKey && key === 'home') action = 'home';
-    if (action) { e.preventDefault(); ping('!key|' + action); }
+    const ctrl = e.ctrlKey && !e.altKey;
+    let a = '';
+    if ((ctrl && key === 'l') || (e.altKey && key === 'd') || key === 'f6') a = 'focus';
+    else if (e.altKey && key === 'home') a = 'home';
+    else if (ctrl && e.shiftKey && key === 't') a = 'reopen';
+    else if (ctrl && key === 't') a = 'newtab';
+    else if (ctrl && (key === 'w' || key === 'f4')) a = 'close';
+    else if (ctrl && key === 'tab') a = e.shiftKey ? 'prev' : 'next';
+    else if (ctrl && key === 'pagedown') a = 'next';
+    else if (ctrl && key === 'pageup') a = 'prev';
+    else if (ctrl && key === 'h') a = 'history';
+    else if (ctrl && key === 'j') a = 'downloads';
+    else if (ctrl && key === 'd') a = 'bookmark';
+    else if (ctrl && e.shiftKey && key === 'o') a = 'bookmarks';
+    else if (ctrl && key >= '1' && key <= '9') a = 'tab' + key;
+    if (a) { e.preventDefault(); e.stopPropagation(); ping('!key|' + a); }
   }, true);
 })();"#;
 
-pub fn memory(token: &str, lang: &str) -> String {
-    MEMORY_HTML.replace("__ATOM_TOKEN__", token).replace("__ATOM_LANG__", lang)
+fn fill(html: &str, token: &str, lang: &str) -> String {
+    html.replace("__ATOM_TOKEN__", token).replace("__ATOM_LANG__", lang)
 }
 
 pub fn bar(token: &str, lang: &str) -> String {
-    BAR_HTML.replace("__ATOM_TOKEN__", token).replace("__ATOM_LANG__", lang)
+    fill(BAR_HTML, token, lang)
 }
 
-fn engine_id(engine: SearchEngine) -> &'static str {
+pub fn memory(token: &str, lang: &str) -> String {
+    fill(MEMORY_HTML, token, lang)
+}
+
+pub fn menu(token: &str, lang: &str) -> String {
+    fill(MENU_HTML, token, lang)
+}
+
+/// JSON, безопасный для вставки внутрь `<script>`: заголовки сайтов не смогут
+/// закрыть тег и подсунуть свой код во внутреннюю страницу.
+pub fn script_json(value: &serde_json::Value) -> String {
+    value.to_string().replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026")
+}
+
+pub fn engine_id(engine: SearchEngine) -> &'static str {
     match engine {
         SearchEngine::Google => "google",
         SearchEngine::DuckDuckGo => "duckduckgo",
@@ -83,36 +145,73 @@ fn engine_name(engine: SearchEngine) -> &'static str {
 }
 
 /// Отвечает на запросы `https://atom.localhost/…`.
-pub fn serve(req: &Request<Vec<u8>>, token: &str, settings: &RwLock<Settings>) -> Response<Cow<'static, [u8]>> {
-    let Ok(s) = settings.read().map(|s| s.clone()) else { return not_found() };
-    let engine = s.engine();
+pub fn serve(req: &Request<Vec<u8>>, token: &str, shared: &Shared) -> Response<Cow<'static, [u8]>> {
+    let s = shared.settings();
+    let page = |html: &str, state: serde_json::Value| html.replace("__ATOM_STATE__", &script_json(&state));
     let body = match req.uri().path() {
-        "/" | "/start" => START_HTML.replace("__ATOM_ENGINE__", engine_name(engine)),
+        "/" | "/start" => {
+            let tiles: Vec<_> = shared
+                .bookmarks
+                .lock()
+                .map(|b| b.items().iter().rev().take(8).map(|b| serde_json::json!({"url": b.url, "title": b.title})).collect())
+                .unwrap_or_default();
+            page(START_HTML, serde_json::json!({ "engine": engine_name(s.engine()), "tiles": tiles }))
+        }
         "/welcome" => WELCOME_HTML.to_string(),
-        "/settings" => {
-            let state = serde_json::json!({
-                "engine": engine_id(engine),
+        "/settings" => page(
+            SETTINGS_HTML,
+            serde_json::json!({
+                "engine": engine_id(s.engine()),
                 "language": if s.ui_language().is_empty() { "auto" } else { s.ui_language() },
+                "startup": if s.restore_session() { "restore" } else { "new" },
                 "auto_update": s.auto_update,
                 "dark_sites": s.dark_mode(),
                 "no_autoplay": s.no_autoplay,
                 "reduce_motion": s.reduce_motion,
                 "mem_counter": s.mem_counter,
+                "sleep_minutes": s.sleep_minutes.to_string(),
+                "keep_audio_awake": s.keep_audio_awake,
+                "save_passwords": s.save_passwords,
+                "autofill": s.autofill,
+                "history_days": s.history_days.to_string(),
                 "restart_needed": restart_needed(&s),
                 "version": crate::updater::VERSION,
-            });
-            SETTINGS_HTML.replace("__ATOM_STATE__", &state.to_string())
+            }),
+        ),
+        "/history" => {
+            let visits: Vec<_> = shared
+                .history
+                .lock()
+                .map(|h| {
+                    h.recent(5000)
+                        .into_iter()
+                        .map(|v| serde_json::json!({"id": v.id, "url": v.url, "title": v.title, "time": v.time}))
+                        .collect()
+                })
+                .unwrap_or_default();
+            page(HISTORY_HTML, serde_json::json!({ "visits": visits }))
+        }
+        "/bookmarks" => {
+            let items: Vec<_> = shared
+                .bookmarks
+                .lock()
+                .map(|b| b.items().iter().rev().map(|b| serde_json::json!({"url": b.url, "title": b.title, "added": b.added})).collect())
+                .unwrap_or_default();
+            page(BOOKMARKS_HTML, serde_json::json!({ "items": items }))
+        }
+        "/downloads" => {
+            let items = shared.downloads.lock().map(|d| serde_json::to_value(&*d).unwrap_or_default()).unwrap_or_default();
+            page(DOWNLOADS_HTML, serde_json::json!({ "items": items }))
         }
         _ => return not_found(),
     };
-    let body = body.replace("__ATOM_TOKEN__", token).replace("__ATOM_LANG__", s.ui_language());
     Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         // Чужой сайт не может встроить наши страницы в рамку и подсунуть клик.
         .header(header::X_FRAME_OPTIONS, "DENY")
         .header(header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'")
-        .body(Cow::Owned(body.into_bytes()))
+        .body(Cow::Owned(fill(&body, token, s.ui_language()).into_bytes()))
         .unwrap_or_else(|_| not_found())
 }
 
@@ -122,9 +221,13 @@ fn not_found() -> Response<Cow<'static, [u8]>> {
     res
 }
 
+pub fn is_internal(url: &str) -> bool {
+    url.starts_with(ORIGIN) || url.starts_with("about:")
+}
+
 /// Адрес для адресной строки: внутренние страницы показываются пустой строкой.
 pub fn display_url(url: &str) -> &str {
-    if url.starts_with(ORIGIN) || url.starts_with("about:") {
+    if is_internal(url) {
         ""
     } else {
         url

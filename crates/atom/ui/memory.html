@@ -7,61 +7,79 @@
   html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0a0a;
     font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: #f2f2f2; user-select: none; }
   @keyframes pop { from { opacity: 0; transform: scale(.92) translateY(-8px); } to { opacity: 1; transform: none; } }
-  .card { position: absolute; inset: 0; box-sizing: border-box; padding: 16px 0 12px; background: #141414;
+  .card { position: absolute; inset: 0; box-sizing: border-box; padding: 16px 0 12px; background: #141414; display: flex; flex-direction: column;
     border: 1px solid #2c2c2c; border-radius: 22px; box-shadow: inset 0 1px 0 rgba(255,255,255,.1);
     animation: pop .32s cubic-bezier(.34,1.6,.5,1); transform-origin: top right; }
-  .head { display: flex; align-items: baseline; justify-content: space-between; padding: 0 20px 12px; margin-bottom: 6px; border-bottom: 1px solid #262626; }
+  .head { display: flex; align-items: baseline; justify-content: space-between; padding: 0 20px 12px; margin-bottom: 4px; border-bottom: 1px solid #262626; }
   .head span { font-size: 13px; font-weight: 600; }
   .total { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
-  .row { display: flex; align-items: center; gap: 10px; padding: 8px 20px; font-size: 13px; }
+  #rows { flex: 1; overflow-y: auto; scrollbar-width: thin; }
+  .row { display: flex; align-items: center; gap: 10px; margin: 0 6px; padding: 7px 14px; border-radius: 14px; font-size: 12.5px; }
+  .row:hover { background: #1d1d1d; }
   .dot { width: 20px; height: 20px; border-radius: 999px; background: #e9e9e9; color: #000; display: inline-flex;
     align-items: center; justify-content: center; font-size: 10.5px; font-weight: 700; flex-shrink: 0; }
-  .name { flex: 1; min-width: 0; }
-  .name small { display: block; color: #8a8a8a; font-size: 11.5px; margin-top: 2px; }
-  .val { color: #cfcfcf; font-variant-numeric: tabular-nums; }
-  p { margin: 8px 20px 0; padding-top: 10px; border-top: 1px solid #262626; font-size: 11.5px; line-height: 1.45; color: #9a9a9a; }
-  button { position: absolute; top: 12px; right: 12px; width: 26px; height: 26px; border: 0; border-radius: 999px; background: transparent;
-    color: #9a9a9a; cursor: pointer; display: none; }
+  .row.sleep .dot { background: #1c1c1c; color: #8a8a8a; }
+  .row.sys .dot { background: #fff; }
+  .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row.sleep .name { color: #8a8a8a; }
+  .val { color: #cfcfcf; font-variant-numeric: tabular-nums; min-width: 52px; text-align: right; flex-shrink: 0; }
+  .row.sleep .val { color: #8a8a8a; }
+  .row button { border: 1px solid #3a3a3a; background: transparent; color: #e6e6e6; border-radius: 999px; font: inherit; font-size: 11px;
+    padding: 3px 10px; cursor: pointer; flex-shrink: 0; transition: transform .28s cubic-bezier(.34,1.7,.5,1); }
+  .row button:hover { background: #fff; color: #000; }
+  .row button:active { transform: scale(.9); }
+  p { margin: 6px 20px 0; padding-top: 10px; border-top: 1px solid #262626; font-size: 11.5px; line-height: 1.45; color: #9a9a9a; }
 </style>
 </head>
 <body>
 <div class="card">
   <div class="head"><span id="title"></span><span class="total" id="total">…</span></div>
-  <div class="row"><span class="dot" id="d-app"></span><span class="name" id="n-app"></span><span class="val" id="app">…</span></div>
-  <div class="row"><span class="dot" id="d-pages"></span><span class="name" id="n-pages"></span><span class="val" id="pages">…</span></div>
-  <div class="row"><span class="dot" id="d-engine"></span><span class="name" id="n-engine"></span><span class="val" id="engine">…</span></div>
+  <div id="rows"></div>
   <p id="note"></p>
 </div>
 <script>
   const TOKEN = '__ATOM_TOKEN__';
-  const send = (cmd) => window.ipc.postMessage(TOKEN + '|' + cmd + '|');
+  const send = (cmd, arg = '') => window.ipc.postMessage(TOKEN + '|' + cmd + '|' + arg);
   const DICT = {
-    ru: { title: 'Память', mb: 'МБ', dots: ['A', 'С', 'Д'], app: ['Atom', 'окно и логика на Rust'], pages: ['Страницы', 'открытый сайт и панель адреса'],
-      engine: ['Движок WebView2', 'главный процесс, видеокарта, сеть'],
-      note: 'Те же цифры, что в Диспетчере задач. Свёрнутый Atom отдаёт лишнюю память и замораживает страницы.' },
-    uk: { title: 'Пам’ять', mb: 'МБ', dots: ['A', 'С', 'Р'], app: ['Atom', 'вікно й логіка на Rust'], pages: ['Сторінки', 'відкритий сайт і панель адреси'],
-      engine: ['Рушій WebView2', 'головний процес, відеокарта, мережа'],
-      note: 'Ті самі цифри, що в Диспетчері завдань. Згорнутий Atom віддає зайву пам’ять і заморожує сторінки.' },
-    en: { title: 'Memory', mb: 'MB', dots: ['A', 'P', 'E'], app: ['Atom', 'window and Rust logic'], pages: ['Pages', 'the open site and the address bar'],
-      engine: ['WebView2 engine', 'main process, GPU, network'],
-      note: 'Same numbers as Task Manager. When minimized, Atom gives back spare memory and freezes pages.' }
+    ru: { title: 'Память', mb: 'МБ', app: 'Atom и панель', engine: 'Движок WebView2', sleep: 'Усыпить', asleep: 'спит', newTab: 'Новая вкладка',
+      note: 'Те же цифры, что в Диспетчере задач. Неактивные вкладки засыпают сами, адрес и прокрутка сохраняются.' },
+    uk: { title: 'Пам’ять', mb: 'МБ', app: 'Atom і панель', engine: 'Рушій WebView2', sleep: 'Приспати', asleep: 'спить', newTab: 'Нова вкладка',
+      note: 'Ті самі цифри, що в Диспетчері завдань. Неактивні вкладки засинають самі, адреса й прокрутка зберігаються.' },
+    en: { title: 'Memory', mb: 'MB', app: 'Atom and toolbar', engine: 'WebView2 engine', sleep: 'Sleep', asleep: 'asleep', newTab: 'New tab',
+      note: 'Same numbers as Task Manager. Inactive tabs fall asleep on their own; address and scroll position are kept.' }
   };
   const L = DICT[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || DICT.en;
   document.getElementById('title').textContent = L.title;
   document.getElementById('note').textContent = L.note;
-  ['app', 'pages', 'engine'].forEach((k, i) => { document.getElementById('d-' + k).textContent = L.dots[i]; });
-  for (const k of ['app', 'pages', 'engine']) {
-    const el = document.getElementById('n-' + k);
-    el.textContent = L[k][0];
-    const s = document.createElement('small'); s.textContent = L[k][1]; el.appendChild(s);
-  }
   const fmt = (n) => n.toLocaleString() + ' ' + L.mb;
-  // Вызывается из Rust с цифрами в мегабайтах.
+  const row = (cls, letter, name, value, button) => {
+    const r = document.createElement('div'); r.className = 'row ' + cls;
+    const d = document.createElement('span'); d.className = 'dot'; d.textContent = letter;
+    const n = document.createElement('span'); n.className = 'name'; n.textContent = name; n.title = name;
+    r.append(d, n);
+    if (button) r.appendChild(button);
+    const v = document.createElement('span'); v.className = 'val'; v.textContent = value; r.appendChild(v);
+    return r;
+  };
+  // Вызывается из Rust: {total, app, engine, tabs:[{id,title,letter,mb,asleep,active}]} в мегабайтах.
   window.atomMemory = (d) => {
     document.getElementById('total').textContent = fmt(d.total);
-    for (const k of ['app', 'pages', 'engine']) document.getElementById(k).textContent = fmt(d[k]);
+    const rows = document.getElementById('rows');
+    const scroll = rows.scrollTop;
+    rows.textContent = '';
+    rows.appendChild(row('sys', 'A', L.app, fmt(d.app)));
+    for (const t of d.tabs) {
+      let btn = null;
+      if (!t.asleep && !t.active) {
+        btn = document.createElement('button'); btn.textContent = L.sleep;
+        btn.addEventListener('click', () => send('tab_sleep', t.id));
+      }
+      rows.appendChild(row(t.asleep ? 'sleep' : '', t.letter || '+', t.title || L.newTab, t.asleep ? L.asleep + ' · 0 ' + L.mb : fmt(t.mb), btn));
+    }
+    rows.appendChild(row('sys', 'E', L.engine, fmt(d.engine)));
+    rows.scrollTop = scroll;
   };
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') send('mem_close'); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') send('popup_close'); });
   send('mem_ready');
 </script>
 </body>

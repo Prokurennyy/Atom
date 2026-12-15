@@ -1,0 +1,47 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0a0a;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: #f2f2f2; user-select: none; }
+  @keyframes pop { from { opacity: 0; transform: scale(.92) translateY(-8px); } to { opacity: 1; transform: none; } }
+  .card { position: absolute; inset: 0; box-sizing: border-box; padding: 8px 6px; background: #141414; border: 1px solid #2c2c2c;
+    border-radius: 22px; box-shadow: inset 0 1px 0 rgba(255,255,255,.1); animation: pop .3s cubic-bezier(.34,1.6,.5,1); transform-origin: top right; }
+  button { display: flex; align-items: center; justify-content: space-between; width: 100%; border: 0; background: transparent; color: #f2f2f2;
+    font: inherit; font-size: 13.5px; padding: 11px 14px; border-radius: 14px; cursor: pointer; text-align: left;
+    transition: transform .28s cubic-bezier(.34,1.7,.5,1), background .15s; }
+  button:hover, button:focus-visible { background: #1f1f1f; outline: none; }
+  button:active { transform: scale(.96); }
+  span.k { font-size: 11.5px; color: #8a8a8a; }
+  hr { border: 0; border-top: 1px solid #242424; margin: 6px 8px; }
+</style>
+</head>
+<body>
+<div class="card" id="card"></div>
+<script>
+  const TOKEN = '__ATOM_TOKEN__';
+  const send = (cmd) => window.ipc.postMessage(TOKEN + '|' + cmd + '|');
+  const L = ({
+    ru: ['Новая вкладка', 'Открыть закрытую вкладку', 'Закладки', 'История', 'Загрузки', 'Настройки'],
+    uk: ['Нова вкладка', 'Відкрити закриту вкладку', 'Закладки', 'Історія', 'Завантаження', 'Налаштування'],
+    en: ['New tab', 'Reopen closed tab', 'Bookmarks', 'History', 'Downloads', 'Settings']
+  })[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || ['New tab', 'Reopen closed tab', 'Bookmarks', 'History', 'Downloads', 'Settings'];
+  const items = [['tab_new', 'Ctrl+T'], ['key_reopen', 'Ctrl+Shift+T'], null, ['open_bookmarks', 'Ctrl+Shift+O'], ['open_history', 'Ctrl+H'], ['open_downloads', 'Ctrl+J'], null, ['settings', '']];
+  const card = document.getElementById('card');
+  let n = 0;
+  for (const it of items) {
+    if (!it) { card.appendChild(document.createElement('hr')); continue; }
+    const b = document.createElement('button');
+    const name = document.createElement('span'); name.textContent = L[n++];
+    const k = document.createElement('span'); k.className = 'k'; k.textContent = it[1];
+    b.append(name, k);
+    b.addEventListener('click', () => send(it[0]));
+    card.appendChild(b);
+  }
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') send('popup_close'); });
+  card.querySelector('button').focus();
+</script>
+</body>
+</html>
