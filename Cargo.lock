@@ -32,6 +32,8 @@ dependencies = [
  "atom-core",
  "serde_json",
  "tao",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.59.0",
  "winresource",
  "wry",

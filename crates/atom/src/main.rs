@@ -152,6 +152,7 @@ impl App {
             self.hidden = minimized;
             let _ = self.bar.set_visible(!minimized);
             let _ = self.content.set_visible(!minimized);
+            background_mode(&[&self.bar, &self.content], minimized);
         }
         if !minimized {
             let (w, h) = logical_size(&self.window);
@@ -243,6 +244,36 @@ impl App {
         let _ = self.bar.evaluate_script("window.atom && atom.focus()");
     }
 }
+
+/// Фоновый режим для свёрнутого окна (правило 3):
+/// - движок отдаёт лишнюю память (MemoryUsageLevel::Low);
+/// - страница замораживается целиком: скрипты и таймеры стоят, процессор 0%.
+///   Движок сам не замораживает страницу, которая играет звук, поэтому музыка в фоне
+///   продолжает играть. При разворачивании окна всё возвращается как было.
+#[cfg(windows)]
+fn background_mode(views: &[&WebView], background: bool) {
+    use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
+    use windows_core::Interface;
+    use wry::{MemoryUsageLevel, WebViewExtWindows};
+
+    for view in views {
+        let level = if background { MemoryUsageLevel::Low } else { MemoryUsageLevel::Normal };
+        let _ = view.set_memory_usage_level(level);
+        if let Ok(core) = view.webview().cast::<ICoreWebView2_3>() {
+            unsafe {
+                if background {
+                    let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let _ = core.TrySuspend(&done);
+                } else {
+                    let _ = core.Resume();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn background_mode(_views: &[&WebView], _background: bool) {}
 
 /// Настройки, которые есть только в Windows: тёмная тема движка (полосы прокрутки,
 /// контекстное меню) и тонкие полосы прокрутки поверх страницы.
