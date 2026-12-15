@@ -3,8 +3,12 @@ name: build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   windows:
@@ -13,12 +17,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Тесты
+        run: cargo test -p atom-core
       - name: Сборка
         run: cargo build --release --workspace
       - name: Готовые exe
-        uses: actions/upload-artifact@v4
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/atom.exe dist/Atom-windows-x64.exe
+          cp target/release/atom-bench.exe dist/atom-bench-windows-x64.exe
+      - uses: actions/upload-artifact@v4
         with:
           name: atom-windows-x64
-          path: |
-            target/release/atom.exe
-            target/release/atom-bench.exe
+          path: dist/*
+      # Метка вида v0.1.0-alpha.1 → релиз на странице Releases с готовым exe.
+      - name: Релиз
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Atom $GITHUB_REF_NAME" \
+            --notes-file .github/release-notes.md \
+            --prerelease
