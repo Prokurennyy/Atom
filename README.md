@@ -14,7 +14,8 @@
 </p>
 
 <p align="center">
-  <img src="docs/promo.gif" width="820" alt="Промо-ролик Atom">
+  <img src="docs/promo.gif" width="820" alt="Промо-ролик Atom"><br>
+  <a href="docs/promo.mp4">Смотреть в полном качестве (MP4, 1080p)</a>
 </p>
 
 ---
