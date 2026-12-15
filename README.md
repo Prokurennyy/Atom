@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Prokurennyy/Atom/releases"><b>Скачать Atom для Windows</b></a>
+  <a href="https://github.com/Prokurennyy/Atom/releases"><b>Скачать установщик Atom для Windows</b></a>
 </p>
 
 <p align="center">
@@ -71,6 +71,13 @@ Atom — минималистичный и красивый браузер, ко
 
 Дальше — модули (эконом-режим, тёмная тема, SponsorBlock и другие) и кастомизация. Подробно в [docs/ROADMAP.md](docs/ROADMAP.md).
 
+## Установка
+
+Скачай `Atom-Setup-….exe` со страницы [Releases](https://github.com/Prokurennyy/Atom/releases) и запусти. Права администратора не нужны. Если нет движка WebView2, установщик поставит его сам. Удаление — через Параметры → Приложения.
+
+- Программа: `%LOCALAPPDATA%\Programs\Atom` (или Program Files при установке для всех)
+- Данные: `%LOCALAPPDATA%\Atom`
+
 ## Сборка
 
 Нужны Windows 10/11 и [Rust](https://rustup.rs).
@@ -80,7 +87,7 @@ cargo build --release
 .\target\release\atom.exe
 ```
 
-Каждый пуш в `main` собирает `atom.exe` и `atom-bench.exe` на GitHub: вкладка **Actions** → последняя сборка → **Artifacts**.
+Каждый пуш в `main` собирает `atom.exe`, установщик и `atom-bench.exe` на GitHub (вкладка **Actions**). Выпуск версии: Actions → **build** → **Run workflow** → номер версии, например `v0.1.0-alpha.4`. Установщик описан в `installer/atom.iss`.
 
 ## Структура
 
