@@ -13,6 +13,10 @@
   <a href="https://github.com/Prokurennyy/Atom/releases"><b>Скачать Atom для Windows</b></a>
 </p>
 
+<p align="center">
+  <img src="docs/promo.gif" width="820" alt="Промо-ролик Atom">
+</p>
+
 ---
 
 ## Что это
