@@ -13,6 +13,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod fatal;
+mod memory;
 mod pages;
 mod updater;
 
@@ -20,10 +21,13 @@ use atom_core::{
     omnibox,
     settings::{SearchEngine, Settings},
 };
-use std::sync::{Arc, RwLock};
+use std::{
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
+};
 use tao::{
     dpi::LogicalSize,
-    event::{Event, WindowEvent},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     window::{Window, WindowBuilder},
 };
@@ -58,6 +62,12 @@ struct App {
     hidden: bool,
     update: Option<updater::Found>,
     proxy: EventLoopProxy<UserEvent>,
+    /// Нужен, чтобы создавать новые веб-панели (окно памяти) с той же папкой данных.
+    context: WebContext,
+    /// Окно памяти: создаётся по клику и уничтожается при закрытии (правило 2).
+    mem_popup: Option<WebView>,
+    /// Когда следующий раз обновить счётчик памяти.
+    next_mem_poll: Instant,
 }
 
 fn main() {
@@ -138,7 +148,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .build_as_child(&window)?;
 
     let proxy = event_loop.create_proxy();
-    let mut app = App { window, bar, content, token, settings, hidden: false, update: None, proxy };
+    let mut app = App {
+        window,
+        bar,
+        content,
+        token,
+        settings,
+        hidden: false,
+        update: None,
+        proxy,
+        context,
+        mem_popup: None,
+        next_mem_poll: Instant::now() + Duration::from_secs(2),
+    };
 
     // Автообновление: один раз при запуске и не чаще раза в сутки (правило 3).
     let due = app
@@ -165,18 +187,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::Title(title)) => app.on_title(&title),
             Event::UserEvent(UserEvent::OpenHere(url)) => app.open_here(&url),
             Event::UserEvent(UserEvent::UpdateChecked(checked, found, manual)) => app.on_update_checked(checked, found, manual),
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.poll_memory(),
             _ => {}
+        }
+        if *control_flow != ControlFlow::Exit {
+            *control_flow = app.control_flow();
         }
     });
 }
 
 impl App {
     fn on_resize(&mut self) {
+        // Окно памяти привязано к углу — при изменении размера просто закрываем.
+        self.close_memory();
         // Свёрнутое окно: прячем веб-панели. Движок перестаёт их рисовать и замедляет
         // таймеры страниц, а звук продолжает играть (правило 3).
         let minimized = self.window.is_minimized();
         if minimized != self.hidden {
             self.hidden = minimized;
+            if !minimized {
+                self.next_mem_poll = Instant::now(); // сразу свежая цифра после разворачивания
+            }
             let _ = self.bar.set_visible(!minimized);
             let _ = self.content.set_visible(!minimized);
             background_mode(&[&self.bar, &self.content], minimized);
@@ -235,6 +266,15 @@ impl App {
             }
             "set" => self.set_option(arg),
             "check_update" => self.check_updates(true),
+            "mem" => {
+                if self.mem_popup.is_some() {
+                    self.close_memory();
+                } else {
+                    self.open_memory();
+                }
+            }
+            "mem_ready" => self.poll_memory(),
+            "mem_close" => self.close_memory(),
             "restart" => {
                 if let Ok(exe) = std::env::current_exe() {
                     if std::process::Command::new(exe).arg("--restarted").spawn().is_ok() {
@@ -283,6 +323,7 @@ impl App {
                 }
                 "no_autoplay" => s.no_autoplay = value == "true",
                 "reduce_motion" => s.reduce_motion = value == "true",
+                "mem_counter" => s.mem_counter = value == "true",
                 "engine" => match SearchEngine::from_id(value) {
                     Some(engine) => s.search_engine = Some(engine),
                     None => return,
@@ -296,6 +337,13 @@ impl App {
             }
             let _ = s.save();
         }
+        if key == "mem_counter" {
+            self.next_mem_poll = Instant::now();
+            if value != "true" {
+                let _ = self.bar.evaluate_script("window.atom && atom.setMemory(null)");
+                self.close_memory();
+            }
+        }
         if let Ok(s) = self.settings.read() {
             if dark_changed {
                 // «Выкл» и «Где есть своя» применяются сразу, «Все сайты» — после перезапуска.
@@ -308,6 +356,76 @@ impl App {
             // Перерисовать панель и текущую страницу на новом языке.
             let _ = self.bar.load_html(&pages::bar(&self.token, &self.language()));
             let _ = self.content.reload();
+        }
+    }
+
+    /// Ждём событий; пока включён счётчик памяти и окно открыто — просыпаемся
+    /// к следующему замеру. Свёрнутый Atom только ждёт (правило 3).
+    fn control_flow(&self) -> ControlFlow {
+        if self.mem_counter_on() && !self.hidden {
+            ControlFlow::WaitUntil(self.next_mem_poll)
+        } else {
+            ControlFlow::Wait
+        }
+    }
+
+    fn mem_counter_on(&self) -> bool {
+        self.settings.read().map(|s| s.mem_counter).unwrap_or(false)
+    }
+
+    fn poll_memory(&mut self) {
+        let interval = if self.mem_popup.is_some() { 1 } else { 5 };
+        self.next_mem_poll = Instant::now() + Duration::from_secs(interval);
+        if !self.mem_counter_on() {
+            let _ = self.bar.evaluate_script("window.atom && atom.setMemory(null)");
+            return;
+        }
+        let Some(usage) = memory::sample(&self.content) else { return };
+        let total = memory::mb(usage.total());
+        let _ = self.bar.evaluate_script(&format!("window.atom && atom.setMemory({total})"));
+        if let Some(popup) = &self.mem_popup {
+            let data = serde_json::json!({
+                "total": memory::mb(usage.total()),
+                "app": memory::mb(usage.app),
+                "pages": memory::mb(usage.pages),
+                "engine": memory::mb(usage.engine),
+            });
+            let _ = popup.evaluate_script(&format!("window.atomMemory && atomMemory({data})"));
+        }
+    }
+
+    /// Окно памяти поверх страницы, под капсулой счётчика.
+    fn open_memory(&mut self) {
+        let (w, _) = logical_size(&self.window);
+        let (pw, ph) = (340.0, 262.0);
+        let bounds = Rect {
+            position: LogicalPosition::new((w - pw - 12.0).max(0.0), BAR_HEIGHT + 6.0).into(),
+            size: ViewSize::new(pw, ph).into(),
+        };
+        let proxy = self.proxy.clone();
+        let popup = windows_options(
+            WebViewBuilder::new_with_web_context(&mut self.context),
+            pages::STARTED_ARGS.get().map(String::as_str).unwrap_or_default(),
+            Theme::Dark,
+        )
+        .with_bounds(bounds)
+        .with_html(pages::memory(&self.token, &self.language()))
+        .with_background_color((10, 10, 10, 255))
+        .with_ipc_handler(move |req| {
+            let _ = proxy.send_event(UserEvent::Message { trusted: true, text: req.into_body() });
+        })
+        .build_as_child(&self.window);
+        if let Ok(popup) = popup {
+            let _ = popup.focus();
+            self.mem_popup = Some(popup);
+            let _ = self.bar.evaluate_script("window.atom && atom.setMemoryOpen(true)");
+        }
+    }
+
+    fn close_memory(&mut self) {
+        if self.mem_popup.take().is_some() {
+            let _ = self.bar.evaluate_script("window.atom && atom.setMemoryOpen(false)");
+            let _ = self.content.focus();
         }
     }
 

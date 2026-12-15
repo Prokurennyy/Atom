@@ -32,6 +32,7 @@ const BAR_HTML: &str = include_str!("../ui/bar.html");
 const WELCOME_HTML: &str = include_str!("../ui/welcome.html");
 const START_HTML: &str = include_str!("../ui/start.html");
 const SETTINGS_HTML: &str = include_str!("../ui/settings.html");
+const MEMORY_HTML: &str = include_str!("../ui/memory.html");
 
 /// Скрипт для каждой страницы (только главный кадр). Он ничего не делает, пока
 /// не случится событие, поэтому на работу сайта не влияет (правило 2).
@@ -56,6 +57,10 @@ pub const PAGE_SCRIPT: &str = r#"(() => {
     if (action) { e.preventDefault(); ping('!key|' + action); }
   }, true);
 })();"#;
+
+pub fn memory(token: &str, lang: &str) -> String {
+    MEMORY_HTML.replace("__ATOM_TOKEN__", token).replace("__ATOM_LANG__", lang)
+}
 
 pub fn bar(token: &str, lang: &str) -> String {
     BAR_HTML.replace("__ATOM_TOKEN__", token).replace("__ATOM_LANG__", lang)
@@ -92,6 +97,7 @@ pub fn serve(req: &Request<Vec<u8>>, token: &str, settings: &RwLock<Settings>) -
                 "dark_sites": s.dark_mode(),
                 "no_autoplay": s.no_autoplay,
                 "reduce_motion": s.reduce_motion,
+                "mem_counter": s.mem_counter,
                 "restart_needed": restart_needed(&s),
                 "version": crate::updater::VERSION,
             });

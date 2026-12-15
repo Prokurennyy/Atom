@@ -24,6 +24,9 @@
     font-weight: 600; white-space: nowrap; color: #000; background: linear-gradient(180deg, #fff, #dcdcdc);
     box-shadow: 0 4px 14px rgba(255,255,255,.12); animation: pop .4s cubic-bezier(.34,1.6,.5,1); }
   #update:hover { color: #000; background: #fff; }
+  #mem { display: none; width: auto; height: 32px; padding: 0 12px; gap: 6px; margin-right: 2px; font: inherit; font-size: 12px;
+    font-weight: 500; font-variant-numeric: tabular-nums; border: 1px solid #2a2a2a; white-space: nowrap; }
+  #mem.open { background: linear-gradient(180deg, #fff, #dcdcdc); color: #000; border-color: #fff; box-shadow: 0 4px 14px rgba(255,255,255,.12); }
   @keyframes pop { from { opacity: 0; transform: scale(.7); } to { opacity: 1; transform: none; } }
 </style>
 </head>
@@ -37,6 +40,7 @@
     <input id="addr" type="text" spellcheck="false" autocomplete="off">
   </label>
   <button id="update" title=""><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12M6 10l6 6 6-6M5 20h14"/></svg><span id="updateText"></span></button>
+  <button id="mem"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="10" rx="1.5"/><path d="M8 7V4M12 7V4M16 7V4M8 20v-3M12 20v-3M16 20v-3"/></svg><span id="memText"></span></button>
   <button id="settings" aria-label="Settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   <button id="home" aria-label="Home"><svg width="17" height="17" viewBox="0 0 256 256" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="20" stroke-linecap="round"><ellipse cx="128" cy="128" rx="98" ry="36" transform="rotate(35 128 128)"/><ellipse cx="128" cy="128" rx="98" ry="36" transform="rotate(-35 128 128)"/></g><circle cx="128" cy="128" r="22" fill="currentColor"/><circle cx="48.5" cy="93" r="13" fill="currentColor"/></svg></button>
 </div>
@@ -55,7 +59,7 @@
   addr.addEventListener('focus', () => addr.select());
   addr.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && addr.value.trim()) { send('go', addr.value); addr.blur(); }
-    if (e.key === 'Escape') { addr.value = shown; addr.blur(); }
+    if (e.key === 'Escape') { addr.value = shown; addr.blur(); send('mem_close'); }
   });
   // Горячие клавиши, пока фокус в панели адреса (на сайтах их ловит pages::PAGE_SCRIPT).
   document.addEventListener('keydown', (e) => {
@@ -66,7 +70,7 @@
     else if (e.altKey && key === 'arrowright') { e.preventDefault(); send('forward'); }
     else if (e.altKey && key === 'home') { e.preventDefault(); send('home'); }
   });
-  for (const id of ['back', 'forward', 'reload', 'home', 'settings']) {
+  for (const id of ['back', 'forward', 'reload', 'home', 'settings', 'mem']) {
     document.getElementById(id).addEventListener('click', () => send(id));
   }
 
@@ -79,6 +83,13 @@
 
   // Вызывается из Rust.
   window.atom = {
+    setMemory(mb) {
+      const b = document.getElementById('mem');
+      const unit = ('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2) === 'en' ? 'MB' : 'МБ';
+      document.getElementById('memText').textContent = mb == null ? '' : mb.toLocaleString() + ' ' + unit;
+      b.style.display = mb == null ? 'none' : 'inline-flex';
+    },
+    setMemoryOpen(open) { document.getElementById('mem').classList.toggle('open', open); },
     showUpdate(version, ready) {
       const b = document.getElementById('update');
       document.getElementById('updateText').textContent = (ready ? UPD.ready : UPD.avail) + version;

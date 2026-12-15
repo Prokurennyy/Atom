@@ -47,6 +47,8 @@ pub struct Settings {
     pub no_autoplay: bool,
     /// Эконом-режим: просить сайты убрать анимации.
     pub reduce_motion: bool,
+    /// Счётчик памяти на панели (опрос раз в 5 секунд, только при открытом окне).
+    pub mem_counter: bool,
     /// Проверять обновления при запуске (не чаще раза в сутки).
     pub auto_update: bool,
     /// Когда последний раз проверяли обновления (секунды Unix).
@@ -61,6 +63,7 @@ impl Default for Settings {
             dark_sites: "native".into(),
             no_autoplay: true,
             reduce_motion: false,
+            mem_counter: true,
             auto_update: true,
             last_update_check: 0,
         }

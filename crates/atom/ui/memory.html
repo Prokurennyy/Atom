@@ -1,0 +1,67 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0a0a;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: #f2f2f2; user-select: none; }
+  @keyframes pop { from { opacity: 0; transform: scale(.92) translateY(-8px); } to { opacity: 1; transform: none; } }
+  .card { position: absolute; inset: 0; box-sizing: border-box; padding: 16px 0 12px; background: #141414;
+    border: 1px solid #2c2c2c; border-radius: 22px; box-shadow: inset 0 1px 0 rgba(255,255,255,.1);
+    animation: pop .32s cubic-bezier(.34,1.6,.5,1); transform-origin: top right; }
+  .head { display: flex; align-items: baseline; justify-content: space-between; padding: 0 20px 12px; margin-bottom: 6px; border-bottom: 1px solid #262626; }
+  .head span { font-size: 13px; font-weight: 600; }
+  .total { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 8px 20px; font-size: 13px; }
+  .dot { width: 20px; height: 20px; border-radius: 999px; background: #e9e9e9; color: #000; display: inline-flex;
+    align-items: center; justify-content: center; font-size: 10.5px; font-weight: 700; flex-shrink: 0; }
+  .name { flex: 1; min-width: 0; }
+  .name small { display: block; color: #8a8a8a; font-size: 11.5px; margin-top: 2px; }
+  .val { color: #cfcfcf; font-variant-numeric: tabular-nums; }
+  p { margin: 8px 20px 0; padding-top: 10px; border-top: 1px solid #262626; font-size: 11.5px; line-height: 1.45; color: #9a9a9a; }
+  button { position: absolute; top: 12px; right: 12px; width: 26px; height: 26px; border: 0; border-radius: 999px; background: transparent;
+    color: #9a9a9a; cursor: pointer; display: none; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="head"><span id="title"></span><span class="total" id="total">…</span></div>
+  <div class="row"><span class="dot">A</span><span class="name" id="n-app"></span><span class="val" id="app">…</span></div>
+  <div class="row"><span class="dot">P</span><span class="name" id="n-pages"></span><span class="val" id="pages">…</span></div>
+  <div class="row"><span class="dot">E</span><span class="name" id="n-engine"></span><span class="val" id="engine">…</span></div>
+  <p id="note"></p>
+</div>
+<script>
+  const TOKEN = '__ATOM_TOKEN__';
+  const send = (cmd) => window.ipc.postMessage(TOKEN + '|' + cmd + '|');
+  const DICT = {
+    ru: { title: 'Память', mb: 'МБ', app: ['Atom', 'окно и логика на Rust'], pages: ['Страницы', 'открытый сайт и панель адреса'],
+      engine: ['Движок WebView2', 'главный процесс, видеокарта, сеть'],
+      note: 'Те же цифры, что в Диспетчере задач. Свёрнутый Atom отдаёт лишнюю память и замораживает страницы.' },
+    uk: { title: 'Пам’ять', mb: 'МБ', app: ['Atom', 'вікно й логіка на Rust'], pages: ['Сторінки', 'відкритий сайт і панель адреси'],
+      engine: ['Рушій WebView2', 'головний процес, відеокарта, мережа'],
+      note: 'Ті самі цифри, що в Диспетчері завдань. Згорнутий Atom віддає зайву пам’ять і заморожує сторінки.' },
+    en: { title: 'Memory', mb: 'MB', app: ['Atom', 'window and Rust logic'], pages: ['Pages', 'the open site and the address bar'],
+      engine: ['WebView2 engine', 'main process, GPU, network'],
+      note: 'Same numbers as Task Manager. When minimized, Atom gives back spare memory and freezes pages.' }
+  };
+  const L = DICT[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || DICT.en;
+  document.getElementById('title').textContent = L.title;
+  document.getElementById('note').textContent = L.note;
+  for (const k of ['app', 'pages', 'engine']) {
+    const el = document.getElementById('n-' + k);
+    el.textContent = L[k][0];
+    const s = document.createElement('small'); s.textContent = L[k][1]; el.appendChild(s);
+  }
+  const fmt = (n) => n.toLocaleString() + ' ' + L.mb;
+  // Вызывается из Rust с цифрами в мегабайтах.
+  window.atomMemory = (d) => {
+    document.getElementById('total').textContent = fmt(d.total);
+    for (const k of ['app', 'pages', 'engine']) document.getElementById(k).textContent = fmt(d[k]);
+  };
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') send('mem_close'); });
+  send('mem_ready');
+</script>
+</body>
+</html>
