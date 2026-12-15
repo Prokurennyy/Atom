@@ -29,7 +29,7 @@ use tao::{
 };
 use wry::{
     dpi::{LogicalPosition, LogicalSize as ViewSize},
-    NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
+    NewWindowResponse, PageLoadEvent, Rect, Theme, WebContext, WebView, WebViewBuilder,
 };
 
 const BAR_HEIGHT: f64 = 52.0;
@@ -68,8 +68,18 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // После «Перезапустить» даём старому движку закрыться: с другими аргументами
+    // новый не запустится, пока жив старый.
+    if std::env::args().any(|a| a == "--restarted") {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
     let token = pages::new_token();
     let settings = Arc::new(RwLock::new(Settings::load()));
+    let (browser_args, content_theme) = {
+        let s = settings.read().map(|s| s.clone()).unwrap_or_default();
+        (s.browser_args(), site_theme(s.dark_mode()))
+    };
+    let _ = pages::STARTED_ARGS.set(browser_args.clone());
     let first_run = settings.read().map(|s| s.is_first_run()).unwrap_or(true);
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -86,7 +96,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut context = WebContext::new(Some(Settings::dir().join("WebView2")));
 
     let bar_proxy = event_loop.create_proxy();
-    let bar = windows_options(WebViewBuilder::new_with_web_context(&mut context))
+    let bar = windows_options(WebViewBuilder::new_with_web_context(&mut context), &browser_args, Theme::Dark)
         .with_bounds(bar_bounds(width))
         .with_html(pages::bar(&token, settings.read().map(|s| s.ui_language().to_string()).unwrap_or_default().as_str()))
         .with_background_color((18, 18, 18, 255))
@@ -100,7 +110,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let load_proxy = event_loop.create_proxy();
     let title_proxy = event_loop.create_proxy();
     let open_proxy = event_loop.create_proxy();
-    let content = windows_options(WebViewBuilder::new_with_web_context(&mut context))
+    let content = windows_options(WebViewBuilder::new_with_web_context(&mut context), &browser_args, content_theme)
         .with_bounds(content_bounds(width, height))
         .with_background_color((10, 10, 10, 255)) // без белой вспышки до загрузки
         .with_custom_protocol("atom".into(), move |_id, req| {
@@ -225,6 +235,13 @@ impl App {
             }
             "set" => self.set_option(arg),
             "check_update" => self.check_updates(true),
+            "restart" => {
+                if let Ok(exe) = std::env::current_exe() {
+                    if std::process::Command::new(exe).arg("--restarted").spawn().is_ok() {
+                        std::process::exit(0);
+                    }
+                }
+            }
             "open_data" => {
                 let dir = Settings::dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -257,8 +274,15 @@ impl App {
     fn set_option(&mut self, arg: &str) {
         let (key, value) = arg.split_once('=').unwrap_or((arg, ""));
         let mut language_changed = false;
+        let mut dark_changed = false;
         if let Ok(mut s) = self.settings.write() {
             match key {
+                "dark_sites" if matches!(value, "off" | "native" | "all") => {
+                    s.dark_sites = value.to_string();
+                    dark_changed = true;
+                }
+                "no_autoplay" => s.no_autoplay = value == "true",
+                "reduce_motion" => s.reduce_motion = value == "true",
                 "engine" => match SearchEngine::from_id(value) {
                     Some(engine) => s.search_engine = Some(engine),
                     None => return,
@@ -271,6 +295,14 @@ impl App {
                 _ => return,
             }
             let _ = s.save();
+        }
+        if let Ok(s) = self.settings.read() {
+            if dark_changed {
+                // «Выкл» и «Где есть своя» применяются сразу, «Все сайты» — после перезапуска.
+                set_site_theme(&self.content, s.dark_mode());
+            }
+            let needed = pages::restart_needed(&s);
+            let _ = self.content.evaluate_script(&format!("window.atomRestartNeeded && atomRestartNeeded({needed})"));
         }
         if language_changed {
             // Перерисовать панель и текущую страницу на новом языке.
@@ -388,19 +420,40 @@ fn background_mode(views: &[&WebView], background: bool) {
 #[cfg(not(windows))]
 fn background_mode(_views: &[&WebView], _background: bool) {}
 
-/// Настройки, которые есть только в Windows: тёмная тема движка (полосы прокрутки,
-/// контекстное меню) и тонкие полосы прокрутки поверх страницы.
+/// Тема для сайтов: тёмная сообщает сайтам «пользователь хочет тёмное», и те, у кого
+/// есть своя тёмная тема, включают её сами. Заодно тёмные полосы прокрутки и меню.
+fn site_theme(dark_mode: &str) -> Theme {
+    if dark_mode == "off" {
+        Theme::Light
+    } else {
+        Theme::Dark
+    }
+}
+
 #[cfg(windows)]
-fn windows_options(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
-    use wry::{ScrollBarStyle, Theme, WebViewBuilderExtWindows};
+fn set_site_theme(view: &WebView, dark_mode: &str) {
+    use wry::WebViewExtWindows;
+    let _ = view.set_theme(site_theme(dark_mode));
+}
+
+#[cfg(not(windows))]
+fn set_site_theme(_view: &WebView, _dark_mode: &str) {}
+
+/// Настройки, которые есть только в Windows: аргументы движка (эконом-режим, тёмные
+/// сайты), тема и тонкие полосы прокрутки поверх страницы. У обеих веб-панелей
+/// аргументы одинаковые: у них общая папка данных.
+#[cfg(windows)]
+fn windows_options<'a>(builder: WebViewBuilder<'a>, args: &str, theme: Theme) -> WebViewBuilder<'a> {
+    use wry::{ScrollBarStyle, WebViewBuilderExtWindows};
     builder
+        .with_additional_browser_args(args)
         .with_https_scheme(true)
-        .with_theme(Theme::Dark)
+        .with_theme(theme)
         .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
 }
 
 #[cfg(not(windows))]
-fn windows_options(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+fn windows_options<'a>(builder: WebViewBuilder<'a>, _args: &str, _theme: Theme) -> WebViewBuilder<'a> {
     builder
 }
 

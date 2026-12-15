@@ -8,6 +8,7 @@
 use atom_core::settings::{SearchEngine, Settings};
 use std::{
     borrow::Cow,
+    sync::OnceLock,
     hash::{BuildHasher, Hasher},
     sync::RwLock,
 };
@@ -18,6 +19,14 @@ pub const ORIGIN: &str = "https://atom.localhost/";
 pub const START_URL: &str = "https://atom.localhost/start";
 pub const WELCOME_URL: &str = "https://atom.localhost/welcome";
 pub const SETTINGS_URL: &str = "https://atom.localhost/settings";
+
+/// С какими аргументами движка запущен этот Atom. Если настройки требуют других —
+/// страница настроек предлагает перезапуск.
+pub static STARTED_ARGS: OnceLock<String> = OnceLock::new();
+
+pub fn restart_needed(settings: &Settings) -> bool {
+    STARTED_ARGS.get().is_some_and(|started| *started != settings.browser_args())
+}
 
 const BAR_HTML: &str = include_str!("../ui/bar.html");
 const WELCOME_HTML: &str = include_str!("../ui/welcome.html");
@@ -80,6 +89,10 @@ pub fn serve(req: &Request<Vec<u8>>, token: &str, settings: &RwLock<Settings>) -
                 "engine": engine_id(engine),
                 "language": if s.ui_language().is_empty() { "auto" } else { s.ui_language() },
                 "auto_update": s.auto_update,
+                "dark_sites": s.dark_mode(),
+                "no_autoplay": s.no_autoplay,
+                "reduce_motion": s.reduce_motion,
+                "restart_needed": restart_needed(&s),
                 "version": crate::updater::VERSION,
             });
             SETTINGS_HTML.replace("__ATOM_STATE__", &state.to_string())

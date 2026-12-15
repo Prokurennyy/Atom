@@ -41,6 +41,12 @@ pub struct Settings {
     pub search_engine: Option<SearchEngine>,
     /// Язык интерфейса: `ru`, `uk`, `en`. `None` — как в Windows.
     pub language: Option<String>,
+    /// Тёмные сайты: `off`, `native` (где есть своя тёмная тема), `all` (перекраска движком).
+    pub dark_sites: String,
+    /// Эконом-режим: видео и звук только после нажатия.
+    pub no_autoplay: bool,
+    /// Эконом-режим: просить сайты убрать анимации.
+    pub reduce_motion: bool,
     /// Проверять обновления при запуске (не чаще раза в сутки).
     pub auto_update: bool,
     /// Когда последний раз проверяли обновления (секунды Unix).
@@ -49,7 +55,15 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { search_engine: None, language: None, auto_update: true, last_update_check: 0 }
+        Settings {
+            search_engine: None,
+            language: None,
+            dark_sites: "native".into(),
+            no_autoplay: true,
+            reduce_motion: false,
+            auto_update: true,
+            last_update_check: 0,
+        }
     }
 }
 
@@ -65,6 +79,30 @@ impl Settings {
             Some(l @ ("ru" | "uk" | "en")) => l,
             _ => "",
         }
+    }
+
+    /// Режим тёмных сайтов с проверкой значения.
+    pub fn dark_mode(&self) -> &str {
+        match self.dark_sites.as_str() {
+            m @ ("off" | "all") => m,
+            _ => "native",
+        }
+    }
+
+    /// Аргументы запуска движка WebView2. Меняются только перезапуском Atom.
+    /// Первая строка — то, что wry передаёт по умолчанию: её нужно сохранить.
+    pub fn browser_args(&self) -> String {
+        let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+        if self.no_autoplay {
+            args.push_str(" --autoplay-policy=user-gesture-required");
+        }
+        if self.reduce_motion {
+            args.push_str(" --force-prefers-reduced-motion");
+        }
+        if self.dark_mode() == "all" {
+            args.push_str(" --enable-features=WebContentsForceDark");
+        }
+        args
     }
 
     pub fn is_first_run(&self) -> bool {
@@ -144,6 +182,23 @@ mod tests {
         let back: Settings = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back.search_engine, Some(SearchEngine::DuckDuckGo));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn browser_args_follow_settings() {
+        let mut s = Settings::default();
+        let a = s.browser_args();
+        assert!(a.starts_with("--disable-features=msWebOOUI"));
+        assert!(a.contains("--autoplay-policy=user-gesture-required"));
+        assert!(!a.contains("reduced-motion") && !a.contains("ForceDark"));
+        s.no_autoplay = false;
+        s.reduce_motion = true;
+        s.dark_sites = "all".into();
+        let a = s.browser_args();
+        assert!(!a.contains("autoplay"));
+        assert!(a.contains("--force-prefers-reduced-motion") && a.contains("WebContentsForceDark"));
+        s.dark_sites = "garbage".into();
+        assert_eq!(s.dark_mode(), "native");
     }
 
     #[test]
