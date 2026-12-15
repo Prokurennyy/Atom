@@ -1,0 +1,78 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Atom</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0a0a0a; color: #f2f2f2;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+  @keyframes pop { from { opacity: 0; transform: scale(.94) translateY(8px); } to { opacity: 1; transform: none; } }
+  main { min-height: 100%; box-sizing: border-box; padding: 40px 24px; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 26px; animation: pop .45s cubic-bezier(.34,1.5,.5,1); }
+  h1 { margin: 0; font-size: 34px; font-weight: 600; letter-spacing: -0.4px; text-align: center; }
+  p { margin: 0; color: #9a9a9a; font-size: 14.5px; text-align: center; }
+  .cards { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; width: 100%; max-width: 660px; }
+  .card { flex: 1 1 190px; max-width: 210px; box-sizing: border-box; padding: 20px 18px; border-radius: 24px; cursor: pointer;
+    background: #111; border: 1px solid #262626; color: inherit; font: inherit; text-align: left;
+    display: flex; flex-direction: column; gap: 6px;
+    transition: transform .28s cubic-bezier(.34,1.7,.5,1), background .18s, box-shadow .18s; }
+  .card:hover { background: #161616; }
+  .card:active { transform: scale(.95); }
+  .card[aria-checked="true"] { background: linear-gradient(180deg, #2a2a2a, #1a1a1a); border-color: #3a3a3a;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.14), 0 8px 22px rgba(0,0,0,.55); }
+  .name { font-size: 16px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; }
+  .dot { width: 18px; height: 18px; border-radius: 999px; border: 1.5px solid #4a4a4a; box-sizing: border-box; }
+  .card[aria-checked="true"] .dot { border: 5px solid #fff; }
+  .hint { font-size: 12.5px; color: #9a9a9a; line-height: 1.4; }
+  .go { height: 46px; padding: 0 34px; border-radius: 999px; border: 0; cursor: pointer; font: inherit; font-size: 15px;
+    font-weight: 600; color: #000; background: linear-gradient(180deg, #fff, #dcdcdc);
+    box-shadow: 0 6px 20px rgba(255,255,255,.1); transition: transform .28s cubic-bezier(.34,1.7,.5,1); }
+  .go:active { transform: scale(.94); }
+  small { color: #7f7f7f; font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1" aria-hidden="true">
+    <ellipse cx="12" cy="12" rx="10" ry="4"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(60 12 12)"/>
+    <ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(120 12 12)"/><circle cx="12" cy="12" r="1.7" fill="#fff" stroke="none"/>
+  </svg>
+  <div style="display:flex;flex-direction:column;gap:10px">
+    <h1 id="title"></h1>
+    <p id="sub"></p>
+  </div>
+  <div class="cards" role="radiogroup" id="cards">
+    <button class="card" role="radio" data-id="google"><span class="name">Google <span class="dot"></span></span><span class="hint" data-h="google"></span></button>
+    <button class="card" role="radio" data-id="duckduckgo"><span class="name">DuckDuckGo <span class="dot"></span></span><span class="hint" data-h="duckduckgo"></span></button>
+    <button class="card" role="radio" data-id="bing"><span class="name">Bing <span class="dot"></span></span><span class="hint" data-h="bing"></span></button>
+  </div>
+  <button class="go" id="go"></button>
+  <small id="later"></small>
+</main>
+<script>
+  const TOKEN = '__ATOM_TOKEN__';
+  const DICT = {
+    ru: { title: 'Добро пожаловать в Atom', sub: 'Выберите поисковую систему для адресной строки',
+      google: 'По умолчанию. Самые полные результаты', duckduckgo: 'Без слежки и персональной рекламы', bing: 'Поиск Microsoft',
+      go: 'Продолжить', later: 'Поменять можно в любой момент в настройках' },
+    uk: { title: 'Ласкаво просимо до Atom', sub: 'Оберіть пошукову систему для адресного рядка',
+      google: 'За замовчуванням. Найповніші результати', duckduckgo: 'Без стеження й персональної реклами', bing: 'Пошук Microsoft',
+      go: 'Продовжити', later: 'Змінити можна будь-коли в налаштуваннях' },
+    en: { title: 'Welcome to Atom', sub: 'Choose a search engine for the address bar',
+      google: 'Default. The most complete results', duckduckgo: 'No tracking or personalized ads', bing: 'Search by Microsoft',
+      go: 'Continue', later: 'You can change it any time in Settings' }
+  };
+  const L = DICT[(navigator.language || 'en').slice(0, 2)] || DICT.en;
+  for (const id of ['title', 'sub', 'go', 'later']) document.getElementById(id).textContent = L[id];
+  document.querySelectorAll('[data-h]').forEach((el) => { el.textContent = L[el.dataset.h]; });
+
+  let picked = 'google';
+  const cards = [...document.querySelectorAll('.card')];
+  const render = () => cards.forEach((c) => c.setAttribute('aria-checked', String(c.dataset.id === picked)));
+  cards.forEach((c) => c.addEventListener('click', () => { picked = c.dataset.id; render(); }));
+  render();
+  document.getElementById('go').addEventListener('click', () => window.ipc.postMessage(TOKEN + '|engine|' + picked));
+</script>
+</body>
+</html>

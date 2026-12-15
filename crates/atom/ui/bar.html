@@ -1,0 +1,64 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #121212; overflow: hidden;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; user-select: none; }
+  .bar { height: 100%; box-sizing: border-box; display: flex; align-items: center; gap: 4px;
+    padding: 0 12px; border-bottom: 1px solid #1e1e1e; }
+  button { width: 34px; height: 34px; border: 0; border-radius: 999px; background: transparent; color: #cfcfcf;
+    display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0;
+    transition: transform .28s cubic-bezier(.34,1.7,.5,1), background .18s; }
+  button:hover { background: #222; color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,.1); }
+  button:active { transform: scale(.9); }
+  label { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px; height: 36px; margin: 0 8px;
+    padding: 0 16px; background: #0a0a0a; border: 1px solid #2a2a2a; border-radius: 999px;
+    box-shadow: inset 0 2px 4px rgba(0,0,0,.7), 0 1px 0 rgba(255,255,255,.06); }
+  label:focus-within { border-color: #5a5a5a; }
+  input { flex: 1 1 auto; min-width: 0; background: transparent; border: 0; outline: none; color: #f2f2f2;
+    font: inherit; font-size: 13.5px; user-select: text; }
+  input::placeholder { color: #8a8a8a; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <button id="back" aria-label="Back"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></button>
+  <button id="forward" aria-label="Forward"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></button>
+  <button id="reload" aria-label="Reload"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg></button>
+  <label>
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#9a9a9a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+    <input id="addr" type="text" spellcheck="false" autocomplete="off">
+  </label>
+  <button id="home" aria-label="Home"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"><ellipse cx="12" cy="12" rx="10" ry="4"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(60 12 12)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(120 12 12)"/><circle cx="12" cy="12" r="1.8" fill="currentColor" stroke="none"/></svg></button>
+</div>
+<script>
+  const TOKEN = '__ATOM_TOKEN__';
+  const send = (cmd, arg = '') => window.ipc.postMessage(TOKEN + '|' + cmd + '|' + arg);
+  const L = ({
+    ru: 'Введите адрес или запрос',
+    uk: 'Введіть адресу або запит',
+    en: 'Enter address or search'
+  })[(navigator.language || 'en').slice(0, 2)] || 'Enter address or search';
+  const addr = document.getElementById('addr');
+  addr.placeholder = L;
+  let shown = '';
+
+  addr.addEventListener('focus', () => addr.select());
+  addr.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && addr.value.trim()) { send('go', addr.value); addr.blur(); }
+    if (e.key === 'Escape') { addr.value = shown; addr.blur(); }
+  });
+  for (const id of ['back', 'forward', 'reload', 'home']) {
+    document.getElementById(id).addEventListener('click', () => send(id));
+  }
+
+  // Вызывается из Rust, когда страница загрузилась.
+  window.atom = {
+    setAddress(url) { shown = url; if (document.activeElement !== addr) addr.value = url; },
+    focus() { addr.focus(); }
+  };
+</script>
+</body>
+</html>
