@@ -47,6 +47,6 @@ jobs:
           TAG="${VERSION:-$GITHUB_REF_NAME}"
           gh release create "$TAG" dist/* \
             --target "$GITHUB_SHA" \
-            --title "Atom $GITHUB_REF_NAME" \
+            --title "Atom $TAG" \
             --notes-file .github/release-notes.md \
             --prerelease
