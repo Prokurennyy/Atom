@@ -9,6 +9,10 @@
   Оставь его в фоне — система этого не почувствует.
 </p>
 
+<p align="center">
+  <a href="https://github.com/Prokurennyy/Atom/releases"><b>Скачать Atom для Windows</b></a>
+</p>
+
 ---
 
 ## Что это
