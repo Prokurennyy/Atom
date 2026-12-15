@@ -1,0 +1,10 @@
+[package]
+name = "atom"
+description = "Atom — лёгкий браузер на Rust для Windows"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tao = "0.37"
+wry = "0.57"

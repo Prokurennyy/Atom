@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/atom", "crates/atom-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Правило 1: релиз собирается на минимальный размер и максимальную скорость.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
