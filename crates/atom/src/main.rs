@@ -14,6 +14,7 @@
 
 mod fatal;
 mod pages;
+mod updater;
 
 use atom_core::{
     omnibox,
@@ -43,6 +44,8 @@ enum UserEvent {
     Title(String),
     /// Сайт хочет открыть новое окно — пока вкладок нет, открываем здесь же.
     OpenHere(String),
+    /// Проверка обновлений закончилась: время проверки и что нашли.
+    UpdateChecked(Option<u64>, Option<updater::Found>),
 }
 
 /// Всё, что нужно обработчику команд.
@@ -53,6 +56,7 @@ struct App {
     token: String,
     settings: Arc<RwLock<Settings>>,
     hidden: bool,
+    update: Option<updater::Found>,
 }
 
 fn main() {
@@ -122,7 +126,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .build_as_child(&window)?;
 
-    let mut app = App { window, bar, content, token, settings, hidden: false };
+    let mut app = App { window, bar, content, token, settings, hidden: false, update: None };
+
+    // Автообновление: один раз при запуске и не чаще раза в сутки (правило 3).
+    let due = app
+        .settings
+        .read()
+        .map(|s| s.auto_update && atom_core::update::is_due(s.last_update_check, updater::now()))
+        .unwrap_or(false);
+    if due && updater::VERSION != "0.0.0-dev" {
+        let proxy = event_loop.create_proxy();
+        updater::spawn_check(move |checked, found| {
+            let _ = proxy.send_event(UserEvent::UpdateChecked(checked, found));
+        });
+    }
 
     event_loop.run(move |event, _, control_flow| {
         // Правило 3: ждём событий, а не крутим цикл. В простое — 0% процессора.
@@ -138,6 +155,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::PageLoaded) => app.sync_address(),
             Event::UserEvent(UserEvent::Title(title)) => app.on_title(&title),
             Event::UserEvent(UserEvent::OpenHere(url)) => app.open_here(&url),
+            Event::UserEvent(UserEvent::UpdateChecked(checked, found)) => app.on_update_checked(checked, found),
             _ => {}
         }
     });
@@ -198,6 +216,16 @@ impl App {
                 let _ = self.content.reload();
             }
             "home" => self.go_home(),
+            "update" => {
+                if let Some(updater::Found::Ready { installer, .. }) = &self.update {
+                    if updater::install(installer).is_ok() {
+                        // Закрываемся, установщик заменит файлы и запустит Atom снова.
+                        std::process::exit(0);
+                    }
+                } else if let Some(updater::Found::Available { page, .. }) = &self.update {
+                    let _ = self.content.load_url(page);
+                }
+            }
             "engine" => {
                 if let Some(engine) = SearchEngine::from_id(arg) {
                     if let Ok(mut s) = self.settings.write() {
@@ -209,6 +237,21 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn on_update_checked(&mut self, checked: Option<u64>, found: Option<updater::Found>) {
+        if let (Some(time), Ok(mut s)) = (checked, self.settings.write()) {
+            s.last_update_check = time;
+            let _ = s.save();
+        }
+        let Some(found) = found else { return };
+        let (version, ready) = match &found {
+            updater::Found::Ready { version, .. } => (version.clone(), true),
+            updater::Found::Available { version, .. } => (version.clone(), false),
+        };
+        let version = serde_json::to_string(&version).unwrap_or_else(|_| "\"\"".into());
+        let _ = self.bar.evaluate_script(&format!("window.atom && atom.showUpdate({version}, {ready})"));
+        self.update = Some(found);
     }
 
     /// Адресная строка показывает то, что на самом деле открыто в движке.

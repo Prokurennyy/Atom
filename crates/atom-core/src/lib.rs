@@ -3,3 +3,4 @@
 
 pub mod omnibox;
 pub mod settings;
+pub mod update;

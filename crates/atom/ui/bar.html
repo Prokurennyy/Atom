@@ -20,6 +20,11 @@
   input { flex: 1 1 auto; min-width: 0; background: transparent; border: 0; outline: none; color: #f2f2f2;
     font: inherit; font-size: 13.5px; user-select: text; }
   input::placeholder { color: #8a8a8a; }
+  #update { display: none; width: auto; height: 32px; padding: 0 14px; gap: 7px; margin-right: 4px; font: inherit; font-size: 12.5px;
+    font-weight: 600; white-space: nowrap; color: #000; background: linear-gradient(180deg, #fff, #dcdcdc);
+    box-shadow: 0 4px 14px rgba(255,255,255,.12); animation: pop .4s cubic-bezier(.34,1.6,.5,1); }
+  #update:hover { color: #000; background: #fff; }
+  @keyframes pop { from { opacity: 0; transform: scale(.7); } to { opacity: 1; transform: none; } }
 </style>
 </head>
 <body>
@@ -31,6 +36,7 @@
     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#9a9a9a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
     <input id="addr" type="text" spellcheck="false" autocomplete="off">
   </label>
+  <button id="update" title=""><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12M6 10l6 6 6-6M5 20h14"/></svg><span id="updateText"></span></button>
   <button id="home" aria-label="Home"><svg width="17" height="17" viewBox="0 0 256 256" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="20" stroke-linecap="round"><ellipse cx="128" cy="128" rx="98" ry="36" transform="rotate(35 128 128)"/><ellipse cx="128" cy="128" rx="98" ry="36" transform="rotate(-35 128 128)"/></g><circle cx="128" cy="128" r="22" fill="currentColor"/><circle cx="48.5" cy="93" r="13" fill="currentColor"/></svg></button>
 </div>
 <script>
@@ -63,8 +69,21 @@
     document.getElementById(id).addEventListener('click', () => send(id));
   }
 
-  // Вызывается из Rust, когда страница загрузилась.
+  const UPD = ({
+    ru: { ready: 'Обновить до ', avail: 'Есть версия ', hint: 'Atom закроется, обновится и откроется снова' },
+    uk: { ready: 'Оновити до ', avail: 'Є версія ', hint: 'Atom закриється, оновиться й відкриється знову' },
+    en: { ready: 'Update to ', avail: 'Version available: ', hint: 'Atom will close, update and reopen' }
+  })[(navigator.language || 'en').slice(0, 2)] || { ready: 'Update to ', avail: 'Version available: ', hint: '' };
+  document.getElementById('update').addEventListener('click', () => send('update'));
+
+  // Вызывается из Rust.
   window.atom = {
+    showUpdate(version, ready) {
+      const b = document.getElementById('update');
+      document.getElementById('updateText').textContent = (ready ? UPD.ready : UPD.avail) + version;
+      b.title = ready ? UPD.hint : '';
+      b.style.display = 'inline-flex';
+    },
     setAddress(url) { shown = url; if (document.activeElement !== addr) addr.value = url; },
     focus() { addr.focus(); addr.select(); }
   };

@@ -34,11 +34,21 @@ impl SearchEngine {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// `None` — первый запуск: поисковик ещё не выбран, показываем приветствие.
     pub search_engine: Option<SearchEngine>,
+    /// Проверять обновления при запуске (не чаще раза в сутки).
+    pub auto_update: bool,
+    /// Когда последний раз проверяли обновления (секунды Unix).
+    pub last_update_check: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { search_engine: None, auto_update: true, last_update_check: 0 }
+    }
 }
 
 impl Settings {
@@ -117,7 +127,7 @@ mod tests {
     fn save_is_atomic_and_round_trips() {
         let dir = std::env::temp_dir().join(format!("atom-test-{}", std::process::id()));
         let path = dir.join("settings.json");
-        let s = Settings { search_engine: Some(SearchEngine::DuckDuckGo) };
+        let s = Settings { search_engine: Some(SearchEngine::DuckDuckGo), ..Settings::default() };
         s.save_to(&path).unwrap();
         s.save_to(&path).unwrap(); // перезапись поверх существующего файла
         assert!(!path.with_extension("json.tmp").exists());
@@ -130,5 +140,9 @@ mod tests {
     fn broken_file_gives_defaults() {
         let s: Settings = serde_json::from_str("{\"unknown\": 1}").unwrap();
         assert!(s.is_first_run());
+        // Старый файл настроек без новых полей: автообновление включено по умолчанию.
+        let old: Settings = serde_json::from_str("{\"search_engine\": \"google\"}").unwrap();
+        assert!(old.auto_update);
+        assert_eq!(old.last_update_check, 0);
     }
 }
