@@ -30,8 +30,23 @@ jobs:
         shell: bash
         run: |
           mkdir dist
-          cp target/release/atom.exe dist/Atom-windows-x64.exe
+          cp target/release/atom.exe dist/Atom-portable-windows-x64.exe
           cp target/release/atom-bench.exe dist/atom-bench-windows-x64.exe
+      - name: Установщик
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $v = $env:INPUT_VERSION
+          if (-not $v -and $env:GITHUB_REF_TYPE -eq 'tag') { $v = $env:GITHUB_REF_NAME }
+          if (-not $v) { $v = '0.0.0-dev' }
+          $v = $v.TrimStart('v')
+          $num = ($v -split '-')[0]
+          choco install innosetup --no-progress -y | Out-Null
+          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile installer/MicrosoftEdgeWebview2Setup.exe
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DAppVersion=$v" "/DNumVersion=$num" installer/atom.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
       - uses: actions/upload-artifact@v4
         with:
           name: atom-windows-x64
