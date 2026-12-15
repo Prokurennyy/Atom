@@ -403,13 +403,11 @@ impl App {
             size: ViewSize::new(pw, ph).into(),
         };
         let proxy = self.proxy.clone();
-        let popup = windows_options(
-            WebViewBuilder::new_with_web_context(&mut self.context),
-            pages::STARTED_ARGS.get().map(String::as_str).unwrap_or_default(),
-            Theme::Dark,
-        )
+        let html = pages::memory(&self.token, &self.language());
+        let args = pages::STARTED_ARGS.get().cloned().unwrap_or_default();
+        let popup = windows_options(WebViewBuilder::new_with_web_context(&mut self.context), &args, Theme::Dark)
         .with_bounds(bounds)
-        .with_html(pages::memory(&self.token, &self.language()))
+        .with_html(html)
         .with_background_color((10, 10, 10, 255))
         .with_ipc_handler(move |req| {
             let _ = proxy.send_event(UserEvent::Message { trusted: true, text: req.into_body() });
