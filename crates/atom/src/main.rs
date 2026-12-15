@@ -2,19 +2,24 @@
 //!
 //! Окно делится на две части, каждая — своя веб-панель WebView2:
 //! - сверху панель адреса (`ui/bar.html`);
-//! - ниже страница: сайт, стартовая страница или приветствие при первом запуске.
+//! - ниже страница: сайт или внутренняя страница Atom (`pages.rs`).
 //!
-//! Панели и Rust общаются сообщениями `ТОКЕН|команда|аргумент`. Токен случайный при
-//! каждом запуске и есть только в наших страницах, поэтому сайт не может управлять Atom.
+//! Команды от наших страниц приходят как `ТОКЕН|команда|аргумент`. Rust выполняет их,
+//! только если совпал токен (он новый при каждом запуске) и отправитель — сама панель
+//! адреса или внутренняя страница `https://atom.localhost/…`. Обычный сайт может прислать
+//! только безобидные сигналы без данных (`!nav`, `!key|…`), см. `pages::PAGE_SCRIPT`.
 
 // В релизе не показываем окно консоли.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod fatal;
+mod pages;
 
 use atom_core::{
     omnibox,
     settings::{SearchEngine, Settings},
 };
-use std::hash::{BuildHasher, Hasher};
+use std::sync::{Arc, RwLock};
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
@@ -23,23 +28,44 @@ use tao::{
 };
 use wry::{
     dpi::{LogicalPosition, LogicalSize as ViewSize},
-    PageLoadEvent, Rect, WebView, WebViewBuilder,
+    NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
 };
 
 const BAR_HEIGHT: f64 = 52.0;
-const BAR_HTML: &str = include_str!("../ui/bar.html");
-const WELCOME_HTML: &str = include_str!("../ui/welcome.html");
-const START_HTML: &str = include_str!("../ui/start.html");
 
 /// События от веб-панелей в главный цикл.
 enum UserEvent {
-    Message(String),
-    PageLoaded(String),
+    /// Сообщение от страницы. `trusted` — отправитель наша страница, а не сайт.
+    Message { trusted: bool, text: String },
+    /// Страница загрузилась: обновить адресную строку.
+    PageLoaded,
+    /// Сменился заголовок страницы.
+    Title(String),
+    /// Сайт хочет открыть новое окно — пока вкладок нет, открываем здесь же.
+    OpenHere(String),
 }
 
-fn main() -> wry::Result<()> {
-    let token = new_token();
-    let mut settings = Settings::load();
+/// Всё, что нужно обработчику команд.
+struct App {
+    window: Window,
+    bar: WebView,
+    content: WebView,
+    token: String,
+    settings: Arc<RwLock<Settings>>,
+    hidden: bool,
+}
+
+fn main() {
+    fatal::install_panic_hook();
+    if let Err(err) = run() {
+        fatal::show_startup_error(&err.to_string());
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let token = pages::new_token();
+    let settings = Arc::new(RwLock::new(Settings::load()));
+    let first_run = settings.read().map(|s| s.is_first_run()).unwrap_or(true);
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let window = WindowBuilder::new()
@@ -47,41 +73,56 @@ fn main() -> wry::Result<()> {
         .with_window_icon(window_icon())
         .with_inner_size(LogicalSize::new(1280.0, 800.0))
         .with_min_inner_size(LogicalSize::new(480.0, 320.0))
-        .build(&event_loop)
-        .expect("не удалось создать окно");
-
+        .build(&event_loop)?;
     let (width, height) = logical_size(&window);
 
-    let proxy = event_loop.create_proxy();
-    let bar = WebViewBuilder::new()
+    // Данные движка (cookie, кэш) — в %LOCALAPPDATA%\Atom\WebView2, а не рядом с exe:
+    // в папку с программой может не быть прав на запись.
+    let mut context = WebContext::new(Some(Settings::dir().join("WebView2")));
+
+    let bar_proxy = event_loop.create_proxy();
+    let bar = windows_options(WebViewBuilder::new_with_web_context(&mut context))
         .with_bounds(bar_bounds(width))
-        .with_html(BAR_HTML.replace("__ATOM_TOKEN__", &token))
+        .with_html(pages::bar(&token))
         .with_background_color((18, 18, 18, 255))
         .with_ipc_handler(move |req| {
-            let _ = proxy.send_event(UserEvent::Message(req.into_body()));
+            let _ = bar_proxy.send_event(UserEvent::Message { trusted: true, text: req.into_body() });
         })
         .build_as_child(&window)?;
 
-    let first_page = if settings.is_first_run() {
-        WELCOME_HTML.replace("__ATOM_TOKEN__", &token)
-    } else {
-        start_page(&token, settings.engine())
-    };
+    let (serve_token, serve_settings) = (token.clone(), settings.clone());
     let ipc_proxy = event_loop.create_proxy();
     let load_proxy = event_loop.create_proxy();
-    let content = WebViewBuilder::new()
+    let title_proxy = event_loop.create_proxy();
+    let open_proxy = event_loop.create_proxy();
+    let content = windows_options(WebViewBuilder::new_with_web_context(&mut context))
         .with_bounds(content_bounds(width, height))
-        .with_html(first_page)
         .with_background_color((10, 10, 10, 255)) // без белой вспышки до загрузки
-        .with_ipc_handler(move |req| {
-            let _ = ipc_proxy.send_event(UserEvent::Message(req.into_body()));
+        .with_custom_protocol("atom".into(), move |_id, req| {
+            pages::serve(&req, &serve_token, &serve_settings)
         })
-        .with_on_page_load_handler(move |event, url| {
+        .with_url(if first_run { pages::WELCOME_URL } else { pages::START_URL })
+        .with_initialization_script_for_main_only(pages::PAGE_SCRIPT, true)
+        .with_ipc_handler(move |req| {
+            // Адрес отправителя сообщает сам движок, сайт его подделать не может.
+            let trusted = req.uri().to_string().starts_with(pages::ORIGIN);
+            let _ = ipc_proxy.send_event(UserEvent::Message { trusted, text: req.into_body() });
+        })
+        .with_on_page_load_handler(move |event, _url| {
             if let PageLoadEvent::Finished = event {
-                let _ = load_proxy.send_event(UserEvent::PageLoaded(url));
+                let _ = load_proxy.send_event(UserEvent::PageLoaded);
             }
         })
+        .with_document_title_changed_handler(move |title| {
+            let _ = title_proxy.send_event(UserEvent::Title(title));
+        })
+        .with_new_window_req_handler(move |url, _features| {
+            let _ = open_proxy.send_event(UserEvent::OpenHere(url));
+            NewWindowResponse::Deny
+        })
         .build_as_child(&window)?;
+
+    let mut app = App { window, bar, content, token, settings, hidden: false };
 
     event_loop.run(move |event, _, control_flow| {
         // Правило 3: ждём событий, а не крутим цикл. В простое — 0% процессора.
@@ -91,62 +132,132 @@ fn main() -> wry::Result<()> {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 *control_flow = ControlFlow::Exit;
             }
-            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
-                let (w, h) = logical_size(&window);
-                let _ = bar.set_bounds(bar_bounds(w));
-                let _ = content.set_bounds(content_bounds(w, h));
-            }
-            Event::UserEvent(UserEvent::Message(msg)) => {
-                handle_message(&msg, &token, &mut settings, &bar, &content);
-            }
-            Event::UserEvent(UserEvent::PageLoaded(url)) => {
-                // Наши страницы (приветствие, стартовая) адреса не показывают.
-                let shown = if url.starts_with("about:") || url.starts_with("data:") { "" } else { url.as_str() };
-                let arg = serde_json::to_string(shown).unwrap_or_else(|_| "\"\"".into());
-                let _ = bar.evaluate_script(&format!("window.atom && atom.setAddress({arg})"));
-            }
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. }
+            | Event::WindowEvent { event: WindowEvent::ScaleFactorChanged { .. }, .. } => app.on_resize(),
+            Event::UserEvent(UserEvent::Message { trusted, text }) => app.on_message(trusted, &text),
+            Event::UserEvent(UserEvent::PageLoaded) => app.sync_address(),
+            Event::UserEvent(UserEvent::Title(title)) => app.on_title(&title),
+            Event::UserEvent(UserEvent::OpenHere(url)) => app.open_here(&url),
             _ => {}
         }
     });
 }
 
-/// Выполняет команду от наших страниц. Сообщения без верного токена игнорируются.
-fn handle_message(msg: &str, token: &str, settings: &mut Settings, bar: &WebView, content: &WebView) {
-    let mut parts = msg.splitn(3, '|');
-    if parts.next() != Some(token) {
-        return;
+impl App {
+    fn on_resize(&mut self) {
+        // Свёрнутое окно: прячем веб-панели. Движок перестаёт их рисовать и замедляет
+        // таймеры страниц, а звук продолжает играть (правило 3).
+        let minimized = self.window.is_minimized();
+        if minimized != self.hidden {
+            self.hidden = minimized;
+            let _ = self.bar.set_visible(!minimized);
+            let _ = self.content.set_visible(!minimized);
+        }
+        if !minimized {
+            let (w, h) = logical_size(&self.window);
+            let _ = self.bar.set_bounds(bar_bounds(w));
+            let _ = self.content.set_bounds(content_bounds(w, h));
+        }
     }
-    let cmd = parts.next().unwrap_or("");
-    let arg = parts.next().unwrap_or("");
 
-    match cmd {
-        "go" => {
-            if let Some(url) = omnibox::resolve(arg, settings.engine()) {
-                let _ = content.load_url(&url);
+    fn on_message(&mut self, trusted: bool, text: &str) {
+        // Сигналы без данных — от любой страницы. Выполнить их безопасно.
+        if let Some(signal) = text.strip_prefix('!') {
+            match signal {
+                "nav" => self.sync_address(),
+                "key|focus" => self.focus_address(),
+                "key|home" => self.go_home(),
+                _ => {}
             }
+            return;
         }
-        "back" => {
-            let _ = content.evaluate_script("history.back()");
+
+        // Команды — только от наших страниц и только с верным токеном.
+        let mut parts = text.splitn(3, '|');
+        if !trusted || parts.next() != Some(self.token.as_str()) {
+            return;
         }
-        "forward" => {
-            let _ = content.evaluate_script("history.forward()");
-        }
-        "reload" => {
-            let _ = content.evaluate_script("location.reload()");
-        }
-        "home" => {
-            let _ = content.load_html(&start_page(token, settings.engine()));
-            let _ = bar.evaluate_script("window.atom && atom.setAddress('')");
-        }
-        "engine" => {
-            if let Some(engine) = SearchEngine::from_id(arg) {
-                settings.search_engine = Some(engine);
-                let _ = settings.save();
-                let _ = content.load_html(&start_page(token, engine));
+        let cmd = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("");
+        match cmd {
+            "go" => {
+                let engine = self.settings.read().map(|s| s.engine()).unwrap_or_default();
+                if let Some(url) = omnibox::resolve(arg, engine) {
+                    let _ = self.content.load_url(&url);
+                    let _ = self.content.focus();
+                }
             }
+            "back" => {
+                let _ = self.content.go_back();
+            }
+            "forward" => {
+                let _ = self.content.go_forward();
+            }
+            "reload" => {
+                let _ = self.content.reload();
+            }
+            "home" => self.go_home(),
+            "engine" => {
+                if let Some(engine) = SearchEngine::from_id(arg) {
+                    if let Ok(mut s) = self.settings.write() {
+                        s.search_engine = Some(engine);
+                        let _ = s.save();
+                    }
+                    let _ = self.content.load_url(pages::START_URL);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
+
+    /// Адресная строка показывает то, что на самом деле открыто в движке.
+    fn sync_address(&self) {
+        let url = self.content.url().unwrap_or_default();
+        let arg = serde_json::to_string(pages::display_url(&url)).unwrap_or_else(|_| "\"\"".into());
+        let _ = self.bar.evaluate_script(&format!("window.atom && atom.setAddress({arg})"));
+    }
+
+    fn on_title(&self, title: &str) {
+        let title = title.trim();
+        let url = self.content.url().unwrap_or_default();
+        if title.is_empty() || title == "Atom" || pages::display_url(&url).is_empty() {
+            self.window.set_title("Atom");
+        } else {
+            self.window.set_title(&format!("{title} — Atom"));
+        }
+    }
+
+    fn open_here(&self, url: &str) {
+        // Только обычные сайты: никаких javascript:, file: и прочих схем из чужих окон.
+        if url.starts_with("https://") || url.starts_with("http://") {
+            let _ = self.content.load_url(url);
+        }
+    }
+
+    fn go_home(&self) {
+        let _ = self.content.load_url(pages::START_URL);
+    }
+
+    fn focus_address(&self) {
+        let _ = self.bar.focus();
+        let _ = self.bar.evaluate_script("window.atom && atom.focus()");
+    }
+}
+
+/// Настройки, которые есть только в Windows: тёмная тема движка (полосы прокрутки,
+/// контекстное меню) и тонкие полосы прокрутки поверх страницы.
+#[cfg(windows)]
+fn windows_options(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+    use wry::{ScrollBarStyle, Theme, WebViewBuilderExtWindows};
+    builder
+        .with_https_scheme(true)
+        .with_theme(Theme::Dark)
+        .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
+}
+
+#[cfg(not(windows))]
+fn windows_options(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+    builder
 }
 
 /// Иконка окна и панели задач: берём ту, что вшита в atom.exe (ресурс №1, см. build.rs).
@@ -159,15 +270,6 @@ fn window_icon() -> Option<tao::window::Icon> {
 #[cfg(not(windows))]
 fn window_icon() -> Option<tao::window::Icon> {
     None
-}
-
-fn start_page(token: &str, engine: SearchEngine) -> String {
-    let name = match engine {
-        SearchEngine::Google => "Google",
-        SearchEngine::DuckDuckGo => "DuckDuckGo",
-        SearchEngine::Bing => "Bing",
-    };
-    START_HTML.replace("__ATOM_TOKEN__", token).replace("__ATOM_ENGINE__", name)
 }
 
 fn logical_size(window: &Window) -> (f64, f64) {
@@ -187,18 +289,4 @@ fn content_bounds(width: f64, height: f64) -> Rect {
         position: LogicalPosition::new(0.0, BAR_HEIGHT).into(),
         size: ViewSize::new(width, (height - BAR_HEIGHT).max(0.0)).into(),
     }
-}
-
-/// Случайный токен на один запуск: время + случайное зерно хешера из std.
-fn new_token() -> String {
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default(),
-    );
-    let a = hasher.finish();
-    hasher.write_u64(a);
-    format!("{:016x}{:016x}", a, hasher.finish())
 }

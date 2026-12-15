@@ -51,11 +51,18 @@ impl Settings {
         self.search_engine.is_none()
     }
 
-    pub fn path() -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA")
+    /// Папка данных Atom: `%LOCALAPPDATA%\Atom`. Никогда не папка с exe —
+    /// туда может не быть прав на запись (например, Program Files).
+    pub fn dir() -> PathBuf {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("Atom").join("settings.json")
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Atom")
+    }
+
+    pub fn path() -> PathBuf {
+        Self::dir().join("settings.json")
     }
 
     /// Читает настройки. Нет файла или он испорчен — настройки по умолчанию.
@@ -66,13 +73,20 @@ impl Settings {
             .unwrap_or_default()
     }
 
+    /// Сохраняет атомарно: пишем во временный файл и подменяем. Если Atom упадёт
+    /// посреди записи, старые настройки останутся целыми.
     pub fn save(&self) -> std::io::Result<()> {
-        let path = Self::path();
+        self.save_to(&Self::path())
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string_pretty(self).expect("настройки всегда сериализуются");
-        std::fs::write(path, text)
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)
     }
 }
 
@@ -97,6 +111,19 @@ mod tests {
             assert_eq!(SearchEngine::from_id(id), Some(e));
         }
         assert_eq!(SearchEngine::from_id("yandex"), None);
+    }
+
+    #[test]
+    fn save_is_atomic_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("atom-test-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let s = Settings { search_engine: Some(SearchEngine::DuckDuckGo) };
+        s.save_to(&path).unwrap();
+        s.save_to(&path).unwrap(); // перезапись поверх существующего файла
+        assert!(!path.with_extension("json.tmp").exists());
+        let back: Settings = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.search_engine, Some(SearchEngine::DuckDuckGo));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -50,6 +50,15 @@
     if (e.key === 'Enter' && addr.value.trim()) { send('go', addr.value); addr.blur(); }
     if (e.key === 'Escape') { addr.value = shown; addr.blur(); }
   });
+  // Горячие клавиши, пока фокус в панели адреса (на сайтах их ловит pages::PAGE_SCRIPT).
+  document.addEventListener('keydown', (e) => {
+    const key = e.key.toLowerCase();
+    if ((e.ctrlKey && key === 'l') || (e.altKey && key === 'd') || key === 'f6') { e.preventDefault(); addr.focus(); addr.select(); }
+    else if (key === 'f5' || (e.ctrlKey && key === 'r')) { e.preventDefault(); send('reload'); }
+    else if (e.altKey && key === 'arrowleft') { e.preventDefault(); send('back'); }
+    else if (e.altKey && key === 'arrowright') { e.preventDefault(); send('forward'); }
+    else if (e.altKey && key === 'home') { e.preventDefault(); send('home'); }
+  });
   for (const id of ['back', 'forward', 'reload', 'home']) {
     document.getElementById(id).addEventListener('click', () => send(id));
   }
@@ -57,7 +66,7 @@
   // Вызывается из Rust, когда страница загрузилась.
   window.atom = {
     setAddress(url) { shown = url; if (document.activeElement !== addr) addr.value = url; },
-    focus() { addr.focus(); }
+    focus() { addr.focus(); addr.select(); }
   };
 </script>
 </body>

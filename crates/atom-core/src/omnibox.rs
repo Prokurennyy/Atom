@@ -55,9 +55,19 @@ fn is_ipv4(host: &str) -> bool {
     parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok())
 }
 
+/// Локальные адреса открываем по http: роутеры и домашние серверы обычно без https.
 fn is_local(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.starts_with("localhost") || lower.starts_with("127.") || lower.starts_with("192.168.")
+    let host = lower.split([':', '/', '?', '#']).next().unwrap_or("");
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if !is_ipv4(host) {
+        return false;
+    }
+    let o: Vec<u8> = host.split('.').filter_map(|p| p.parse().ok()).collect();
+    matches!(o.as_slice(), [127, ..] | [10, ..] | [192, 168, ..] | [169, 254, ..])
+        || matches!(o.as_slice(), [172, b, ..] if (16..=31).contains(b))
 }
 
 /// Кодирует запрос для адреса: пробел → `+`, всё кроме букв/цифр/`-_.~` → `%XX` (UTF-8).
@@ -101,6 +111,10 @@ mod tests {
     fn local_addresses_use_http() {
         assert_eq!(resolve("localhost:3000", G).unwrap(), "http://localhost:3000");
         assert_eq!(resolve("192.168.0.1", G).unwrap(), "http://192.168.0.1");
+        assert_eq!(resolve("10.0.0.1/admin", G).unwrap(), "http://10.0.0.1/admin");
+        assert_eq!(resolve("172.20.1.1", G).unwrap(), "http://172.20.1.1");
+        assert_eq!(resolve("8.8.8.8", G).unwrap(), "https://8.8.8.8");
+        assert_eq!(resolve("localhostfan.com", G).unwrap(), "https://localhostfan.com");
     }
 
     #[test]
