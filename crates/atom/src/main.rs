@@ -397,7 +397,7 @@ impl App {
     /// Окно памяти поверх страницы, под капсулой счётчика.
     fn open_memory(&mut self) {
         let (w, _) = logical_size(&self.window);
-        let (pw, ph) = (340.0, 262.0);
+        let (pw, ph) = (340.0, 300.0);
         let bounds = Rect {
             position: LogicalPosition::new((w - pw - 12.0).max(0.0), BAR_HEIGHT + 6.0).into(),
             size: ViewSize::new(pw, ph).into(),

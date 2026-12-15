@@ -27,28 +27,29 @@
 <body>
 <div class="card">
   <div class="head"><span id="title"></span><span class="total" id="total">…</span></div>
-  <div class="row"><span class="dot">A</span><span class="name" id="n-app"></span><span class="val" id="app">…</span></div>
-  <div class="row"><span class="dot">P</span><span class="name" id="n-pages"></span><span class="val" id="pages">…</span></div>
-  <div class="row"><span class="dot">E</span><span class="name" id="n-engine"></span><span class="val" id="engine">…</span></div>
+  <div class="row"><span class="dot" id="d-app"></span><span class="name" id="n-app"></span><span class="val" id="app">…</span></div>
+  <div class="row"><span class="dot" id="d-pages"></span><span class="name" id="n-pages"></span><span class="val" id="pages">…</span></div>
+  <div class="row"><span class="dot" id="d-engine"></span><span class="name" id="n-engine"></span><span class="val" id="engine">…</span></div>
   <p id="note"></p>
 </div>
 <script>
   const TOKEN = '__ATOM_TOKEN__';
   const send = (cmd) => window.ipc.postMessage(TOKEN + '|' + cmd + '|');
   const DICT = {
-    ru: { title: 'Память', mb: 'МБ', app: ['Atom', 'окно и логика на Rust'], pages: ['Страницы', 'открытый сайт и панель адреса'],
+    ru: { title: 'Память', mb: 'МБ', dots: ['A', 'С', 'Д'], app: ['Atom', 'окно и логика на Rust'], pages: ['Страницы', 'открытый сайт и панель адреса'],
       engine: ['Движок WebView2', 'главный процесс, видеокарта, сеть'],
       note: 'Те же цифры, что в Диспетчере задач. Свёрнутый Atom отдаёт лишнюю память и замораживает страницы.' },
-    uk: { title: 'Пам’ять', mb: 'МБ', app: ['Atom', 'вікно й логіка на Rust'], pages: ['Сторінки', 'відкритий сайт і панель адреси'],
+    uk: { title: 'Пам’ять', mb: 'МБ', dots: ['A', 'С', 'Р'], app: ['Atom', 'вікно й логіка на Rust'], pages: ['Сторінки', 'відкритий сайт і панель адреси'],
       engine: ['Рушій WebView2', 'головний процес, відеокарта, мережа'],
       note: 'Ті самі цифри, що в Диспетчері завдань. Згорнутий Atom віддає зайву пам’ять і заморожує сторінки.' },
-    en: { title: 'Memory', mb: 'MB', app: ['Atom', 'window and Rust logic'], pages: ['Pages', 'the open site and the address bar'],
+    en: { title: 'Memory', mb: 'MB', dots: ['A', 'P', 'E'], app: ['Atom', 'window and Rust logic'], pages: ['Pages', 'the open site and the address bar'],
       engine: ['WebView2 engine', 'main process, GPU, network'],
       note: 'Same numbers as Task Manager. When minimized, Atom gives back spare memory and freezes pages.' }
   };
   const L = DICT[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || DICT.en;
   document.getElementById('title').textContent = L.title;
   document.getElementById('note').textContent = L.note;
+  ['app', 'pages', 'engine'].forEach((k, i) => { document.getElementById('d-' + k).textContent = L.dots[i]; });
   for (const k of ['app', 'pages', 'engine']) {
     const el = document.getElementById('n-' + k);
     el.textContent = L[k][0];
