@@ -17,10 +17,12 @@ use wry::http::{header, Request, Response, StatusCode};
 pub const ORIGIN: &str = "https://atom.localhost/";
 pub const START_URL: &str = "https://atom.localhost/start";
 pub const WELCOME_URL: &str = "https://atom.localhost/welcome";
+pub const SETTINGS_URL: &str = "https://atom.localhost/settings";
 
 const BAR_HTML: &str = include_str!("../ui/bar.html");
 const WELCOME_HTML: &str = include_str!("../ui/welcome.html");
 const START_HTML: &str = include_str!("../ui/start.html");
+const SETTINGS_HTML: &str = include_str!("../ui/settings.html");
 
 /// Скрипт для каждой страницы (только главный кадр). Он ничего не делает, пока
 /// не случится событие, поэтому на работу сайта не влияет (правило 2).
@@ -46,8 +48,16 @@ pub const PAGE_SCRIPT: &str = r#"(() => {
   }, true);
 })();"#;
 
-pub fn bar(token: &str) -> String {
-    BAR_HTML.replace("__ATOM_TOKEN__", token)
+pub fn bar(token: &str, lang: &str) -> String {
+    BAR_HTML.replace("__ATOM_TOKEN__", token).replace("__ATOM_LANG__", lang)
+}
+
+fn engine_id(engine: SearchEngine) -> &'static str {
+    match engine {
+        SearchEngine::Google => "google",
+        SearchEngine::DuckDuckGo => "duckduckgo",
+        SearchEngine::Bing => "bing",
+    }
 }
 
 fn engine_name(engine: SearchEngine) -> &'static str {
@@ -60,14 +70,23 @@ fn engine_name(engine: SearchEngine) -> &'static str {
 
 /// Отвечает на запросы `https://atom.localhost/…`.
 pub fn serve(req: &Request<Vec<u8>>, token: &str, settings: &RwLock<Settings>) -> Response<Cow<'static, [u8]>> {
-    let engine = settings.read().map(|s| s.engine()).unwrap_or_default();
+    let Ok(s) = settings.read().map(|s| s.clone()) else { return not_found() };
+    let engine = s.engine();
     let body = match req.uri().path() {
-        "/" | "/start" => START_HTML
-            .replace("__ATOM_TOKEN__", token)
-            .replace("__ATOM_ENGINE__", engine_name(engine)),
-        "/welcome" => WELCOME_HTML.replace("__ATOM_TOKEN__", token),
+        "/" | "/start" => START_HTML.replace("__ATOM_ENGINE__", engine_name(engine)),
+        "/welcome" => WELCOME_HTML.to_string(),
+        "/settings" => {
+            let state = serde_json::json!({
+                "engine": engine_id(engine),
+                "language": if s.ui_language().is_empty() { "auto" } else { s.ui_language() },
+                "auto_update": s.auto_update,
+                "version": crate::updater::VERSION,
+            });
+            SETTINGS_HTML.replace("__ATOM_STATE__", &state.to_string())
+        }
         _ => return not_found(),
     };
+    let body = body.replace("__ATOM_TOKEN__", token).replace("__ATOM_LANG__", s.ui_language());
     Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")

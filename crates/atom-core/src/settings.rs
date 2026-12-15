@@ -39,6 +39,8 @@ impl SearchEngine {
 pub struct Settings {
     /// `None` — первый запуск: поисковик ещё не выбран, показываем приветствие.
     pub search_engine: Option<SearchEngine>,
+    /// Язык интерфейса: `ru`, `uk`, `en`. `None` — как в Windows.
+    pub language: Option<String>,
     /// Проверять обновления при запуске (не чаще раза в сутки).
     pub auto_update: bool,
     /// Когда последний раз проверяли обновления (секунды Unix).
@@ -47,7 +49,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { search_engine: None, auto_update: true, last_update_check: 0 }
+        Settings { search_engine: None, language: None, auto_update: true, last_update_check: 0 }
     }
 }
 
@@ -55,6 +57,14 @@ impl Settings {
     /// Поисковик, которым пользуемся сейчас: выбранный или Google по умолчанию.
     pub fn engine(&self) -> SearchEngine {
         self.search_engine.unwrap_or_default()
+    }
+
+    /// Язык для страниц Atom: выбранный или пустая строка (тогда — язык Windows).
+    pub fn ui_language(&self) -> &str {
+        match self.language.as_deref() {
+            Some(l @ ("ru" | "uk" | "en")) => l,
+            _ => "",
+        }
     }
 
     pub fn is_first_run(&self) -> bool {

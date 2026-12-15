@@ -37,6 +37,7 @@
     <input id="addr" type="text" spellcheck="false" autocomplete="off">
   </label>
   <button id="update" title=""><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12M6 10l6 6 6-6M5 20h14"/></svg><span id="updateText"></span></button>
+  <button id="settings" aria-label="Settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   <button id="home" aria-label="Home"><svg width="17" height="17" viewBox="0 0 256 256" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="20" stroke-linecap="round"><ellipse cx="128" cy="128" rx="98" ry="36" transform="rotate(35 128 128)"/><ellipse cx="128" cy="128" rx="98" ry="36" transform="rotate(-35 128 128)"/></g><circle cx="128" cy="128" r="22" fill="currentColor"/><circle cx="48.5" cy="93" r="13" fill="currentColor"/></svg></button>
 </div>
 <script>
@@ -46,7 +47,7 @@
     ru: 'Введите адрес или запрос',
     uk: 'Введіть адресу або запит',
     en: 'Enter address or search'
-  })[(navigator.language || 'en').slice(0, 2)] || 'Enter address or search';
+  })[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || 'Enter address or search';
   const addr = document.getElementById('addr');
   addr.placeholder = L;
   let shown = '';
@@ -65,7 +66,7 @@
     else if (e.altKey && key === 'arrowright') { e.preventDefault(); send('forward'); }
     else if (e.altKey && key === 'home') { e.preventDefault(); send('home'); }
   });
-  for (const id of ['back', 'forward', 'reload', 'home']) {
+  for (const id of ['back', 'forward', 'reload', 'home', 'settings']) {
     document.getElementById(id).addEventListener('click', () => send(id));
   }
 
@@ -73,7 +74,7 @@
     ru: { ready: 'Обновить до ', avail: 'Есть версия ', hint: 'Atom закроется, обновится и откроется снова' },
     uk: { ready: 'Оновити до ', avail: 'Є версія ', hint: 'Atom закриється, оновиться й відкриється знову' },
     en: { ready: 'Update to ', avail: 'Version available: ', hint: 'Atom will close, update and reopen' }
-  })[(navigator.language || 'en').slice(0, 2)] || { ready: 'Update to ', avail: 'Version available: ', hint: '' };
+  })[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || { ready: 'Update to ', avail: 'Version available: ', hint: '' };
   document.getElementById('update').addEventListener('click', () => send('update'));
 
   // Вызывается из Rust.
@@ -87,6 +88,8 @@
     setAddress(url) { shown = url; if (document.activeElement !== addr) addr.value = url; },
     focus() { addr.focus(); addr.select(); }
   };
+  // Панель готова (в том числе после смены языка): попросить адрес и состояние.
+  send('ready');
 </script>
 </body>
 </html>

@@ -41,7 +41,7 @@
     uk: { q: 'Пошук або адреса сайту', engine: 'Пошук: ' },
     en: { q: 'Search or enter address', engine: 'Search: ' }
   };
-  const L = DICT[(navigator.language || 'en').slice(0, 2)] || DICT.en;
+  const L = DICT[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || DICT.en;
   const q = document.getElementById('q');
   q.placeholder = L.q;
   document.getElementById('engine').textContent = L.engine + ENGINE;

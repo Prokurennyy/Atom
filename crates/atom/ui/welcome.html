@@ -60,7 +60,7 @@
       google: 'Default. The most complete results', duckduckgo: 'No tracking or personalized ads', bing: 'Search by Microsoft',
       go: 'Continue', later: 'You can change it any time in Settings' }
   };
-  const L = DICT[(navigator.language || 'en').slice(0, 2)] || DICT.en;
+  const L = DICT[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || DICT.en;
   for (const id of ['title', 'sub', 'go', 'later']) document.getElementById(id).textContent = L[id];
   document.querySelectorAll('[data-h]').forEach((el) => { el.textContent = L[el.dataset.h]; });
 

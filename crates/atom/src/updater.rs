@@ -26,9 +26,11 @@ pub enum Found {
 
 /// Запускает проверку в отдельном потоке. `on_done` получает время проверки
 /// (если запрос к GitHub удался) и найденное обновление.
-pub fn spawn_check(on_done: impl FnOnce(Option<u64>, Option<Found>) + Send + 'static) {
+pub fn spawn_check(manual: bool, on_done: impl FnOnce(Option<u64>, Option<Found>) + Send + 'static) {
     std::thread::spawn(move || {
-        std::thread::sleep(START_DELAY);
+        if !manual {
+            std::thread::sleep(START_DELAY);
+        }
         match check() {
             Ok(found) => on_done(Some(now()), found),
             Err(_) => on_done(None, None), // нет интернета — попробуем при следующем запуске

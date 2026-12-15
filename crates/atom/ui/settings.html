@@ -1,0 +1,182 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Atom</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; min-height: 100%; background: #0a0a0a; color: #f2f2f2;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+  @keyframes pop { from { opacity: 0; transform: scale(.96) translateY(6px); } to { opacity: 1; transform: none; } }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 36px 24px 48px; display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start; }
+  nav { flex: 1 1 210px; max-width: 240px; display: flex; flex-direction: column; gap: 4px; }
+  h1 { margin: 0 0 14px 12px; font-size: 28px; font-weight: 600; letter-spacing: -0.3px; }
+  .nav { border: 0; cursor: pointer; font: inherit; font-size: 14px; text-align: left; padding: 11px 16px; border-radius: 999px;
+    background: transparent; color: #bdbdbd; transition: transform .28s cubic-bezier(.34,1.7,.5,1), background .18s; }
+  .nav:hover { background: #1a1a1a; }
+  .nav:active { transform: scale(.95); }
+  .nav[aria-current="true"] { background: linear-gradient(180deg, #262626, #1a1a1a); color: #fff; font-weight: 600;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.1), 0 0 0 1px #2c2c2c; }
+  section { flex: 999 1 480px; min-width: 0; background: #111; border: 1px solid #222; border-radius: 26px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.06); overflow: hidden; animation: pop .35s cubic-bezier(.34,1.5,.5,1); }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 18px 22px; border-bottom: 1px solid #1f1f1f; }
+  .row:last-child { border-bottom: 0; }
+  .label { flex: 1 1 220px; min-width: 0; }
+  .title { font-size: 14.5px; font-weight: 500; }
+  .hint { font-size: 12.5px; color: #9a9a9a; margin-top: 4px; line-height: 1.45; }
+  .seg { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; background: #0b0b0b; border: 1px solid #262626; border-radius: 999px; }
+  .seg button { border: 0; cursor: pointer; font: inherit; font-size: 13px; font-weight: 500; height: 32px; min-width: 44px; padding: 0 14px;
+    border-radius: 999px; background: transparent; color: #bdbdbd; transition: transform .28s cubic-bezier(.34,1.7,.5,1); }
+  .seg button:active { transform: scale(.92); }
+  .seg button[aria-pressed="true"] { background: linear-gradient(180deg, #fff, #dcdcdc); color: #000; font-weight: 600; box-shadow: 0 3px 10px rgba(255,255,255,.1); }
+  .switch { flex-shrink: 0; width: 48px; height: 28px; border-radius: 999px; border: 0; padding: 3px; cursor: pointer; display: flex; align-items: center;
+    background: #262626; box-shadow: inset 0 1px 3px rgba(0,0,0,.6); transition: transform .28s cubic-bezier(.34,1.7,.5,1); }
+  .switch:active { transform: scale(.9); }
+  .switch span { width: 22px; height: 22px; border-radius: 999px; background: #8a8a8a; display: block; transition: margin .25s cubic-bezier(.34,1.5,.5,1); }
+  .switch[aria-checked="true"] { background: linear-gradient(180deg, #fff, #d6d6d6); box-shadow: 0 3px 10px rgba(255,255,255,.12); }
+  .switch[aria-checked="true"] span { background: #0a0a0a; margin-left: 20px; }
+  .pill { border: 1px solid #3a3a3a; background: transparent; color: #e6e6e6; border-radius: 999px; font: inherit; font-size: 13px;
+    padding: 9px 18px; cursor: pointer; transition: transform .28s cubic-bezier(.34,1.7,.5,1), background .18s; }
+  .pill:hover { background: #fff; color: #000; }
+  .pill:active { transform: scale(.94); }
+  .pill.primary { background: linear-gradient(180deg, #fff, #dcdcdc); color: #000; border-color: #fff; font-weight: 600; }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; color: #bdbdbd; }
+  .status { font-size: 13px; color: #bdbdbd; }
+  .about { display: flex; align-items: center; gap: 18px; padding: 26px 22px; border-bottom: 1px solid #1f1f1f; }
+  .about b { display: block; font-size: 26px; font-weight: 600; }
+  a { color: #d4d4d4; } a:hover { color: #fff; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav id="nav"><h1 id="t-title"></h1></nav>
+
+  <section id="sec-general">
+    <div class="row">
+      <div class="label"><div class="title" data-t="engine"></div></div>
+      <div class="seg" data-key="engine">
+        <button data-v="google">Google</button><button data-v="duckduckgo">DuckDuckGo</button><button data-v="bing">Bing</button>
+      </div>
+    </div>
+    <div class="row">
+      <div class="label"><div class="title" data-t="language"></div><div class="hint" data-t="languageHint"></div></div>
+      <div class="seg" data-key="language">
+        <button data-v="auto" data-t="auto"></button><button data-v="ru">Русский</button><button data-v="uk">Українська</button><button data-v="en">English</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-updates" hidden>
+    <div class="row">
+      <div class="label"><div class="title" data-t="autoUpdate"></div><div class="hint" data-t="autoUpdateHint"></div></div>
+      <button class="switch" role="switch" id="auto_update"><span></span></button>
+    </div>
+    <div class="row">
+      <div class="label"><div class="title" data-t="current"></div><div class="hint mono" id="version"></div></div>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <span class="status" id="status" aria-live="polite"></span>
+        <button class="pill primary" id="install" hidden></button>
+        <button class="pill" id="check" data-t="checkNow"></button>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-about" hidden>
+    <div class="about">
+      <svg width="64" height="64" viewBox="0 0 256 256" fill="none" aria-hidden="true"><g stroke="#fff" stroke-width="13" stroke-linecap="round"><ellipse cx="128" cy="128" rx="98" ry="36" transform="rotate(35 128 128)"/><ellipse cx="128" cy="128" rx="98" ry="36" transform="rotate(-35 128 128)"/></g><circle cx="128" cy="128" r="22" fill="#fff"/><circle cx="48.5" cy="93" r="13" fill="#fff"/></svg>
+      <div><b>Atom</b><div class="hint"><span data-t="versionWord"></span> <span id="version2" class="mono"></span> · WebView2 · Rust</div></div>
+    </div>
+    <div class="row">
+      <div class="label"><div class="title" data-t="data"></div><div class="hint mono">%LOCALAPPDATA%\Atom</div></div>
+      <button class="pill" id="openData" data-t="openFolder"></button>
+    </div>
+    <div class="row">
+      <div class="label"><div class="title" data-t="source"></div></div>
+      <a href="https://github.com/Prokurennyy/Atom">github.com/Prokurennyy/Atom</a>
+    </div>
+  </section>
+</div>
+<script>
+  const TOKEN = '__ATOM_TOKEN__';
+  const STATE = __ATOM_STATE__;
+  const send = (cmd, arg = '') => window.ipc.postMessage(TOKEN + '|' + cmd + '|' + arg);
+  const DICT = {
+    ru: { title: 'Настройки', general: 'Основные', updates: 'Обновления', about: 'О программе',
+      engine: 'Поисковая система', language: 'Язык интерфейса', languageHint: 'Сайты при этом не переводятся', auto: 'Как в Windows',
+      autoUpdate: 'Проверять обновления автоматически', autoUpdateHint: 'Раз в сутки при запуске. Свёрнутый Atom ничего не проверяет',
+      current: 'Установленная версия', checkNow: 'Проверить сейчас', checking: 'Проверяю…', latest: 'Это последняя версия',
+      error: 'Не удалось проверить. Нет интернета?', ready: 'Обновить до ', available: 'Есть версия ', open: 'Открыть страницу релиза',
+      versionWord: 'Версия', data: 'Папка данных', openFolder: 'Открыть папку', source: 'Исходный код' },
+    uk: { title: 'Налаштування', general: 'Основні', updates: 'Оновлення', about: 'Про програму',
+      engine: 'Пошукова система', language: 'Мова інтерфейсу', languageHint: 'Сайти при цьому не перекладаються', auto: 'Як у Windows',
+      autoUpdate: 'Перевіряти оновлення автоматично', autoUpdateHint: 'Раз на добу під час запуску. Згорнутий Atom нічого не перевіряє',
+      current: 'Встановлена версія', checkNow: 'Перевірити зараз', checking: 'Перевіряю…', latest: 'Це остання версія',
+      error: 'Не вдалося перевірити. Немає інтернету?', ready: 'Оновити до ', available: 'Є версія ', open: 'Відкрити сторінку релізу',
+      versionWord: 'Версія', data: 'Тека даних', openFolder: 'Відкрити теку', source: 'Вихідний код' },
+    en: { title: 'Settings', general: 'General', updates: 'Updates', about: 'About',
+      engine: 'Search engine', language: 'Interface language', languageHint: 'Websites are not translated', auto: 'Same as Windows',
+      autoUpdate: 'Check for updates automatically', autoUpdateHint: 'Once a day at startup. Minimized Atom checks nothing',
+      current: 'Installed version', checkNow: 'Check now', checking: 'Checking…', latest: 'You have the latest version',
+      error: 'Could not check. No internet?', ready: 'Update to ', available: 'Version available: ', open: 'Open the release page',
+      versionWord: 'Version', data: 'Data folder', openFolder: 'Open folder', source: 'Source code' }
+  };
+  const L = DICT[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || DICT.en;
+  document.title = L.title + ' — Atom';
+  document.getElementById('t-title').textContent = L.title;
+  document.querySelectorAll('[data-t]').forEach((el) => { el.textContent = L[el.dataset.t]; });
+  document.getElementById('version').textContent = STATE.version;
+  document.getElementById('version2').textContent = STATE.version;
+
+  // Разделы слева.
+  const sections = ['general', 'updates', 'about'];
+  const nav = document.getElementById('nav');
+  const show = (id) => {
+    sections.forEach((s) => { document.getElementById('sec-' + s).hidden = s !== id; });
+    nav.querySelectorAll('.nav').forEach((b) => b.setAttribute('aria-current', String(b.dataset.s === id)));
+    history.replaceState(null, '', '#' + id);
+  };
+  sections.forEach((s) => {
+    const b = document.createElement('button');
+    b.className = 'nav'; b.dataset.s = s; b.textContent = L[s];
+    b.addEventListener('click', () => show(s));
+    nav.appendChild(b);
+  });
+  show(sections.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'general');
+
+  // Переключатели-капсулы.
+  document.querySelectorAll('.seg').forEach((seg) => {
+    const key = seg.dataset.key;
+    const mark = (v) => seg.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.v === v)));
+    mark(STATE[key]);
+    seg.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { mark(b.dataset.v); send('set', key + '=' + b.dataset.v); }));
+  });
+
+  // Тумблер автообновления.
+  const sw = document.getElementById('auto_update');
+  sw.setAttribute('aria-checked', String(STATE.auto_update));
+  sw.setAttribute('aria-label', L.autoUpdate);
+  sw.addEventListener('click', () => {
+    const on = sw.getAttribute('aria-checked') !== 'true';
+    sw.setAttribute('aria-checked', String(on));
+    send('set', 'auto_update=' + on);
+  });
+
+  // Проверка обновлений вручную. Ответ приходит из Rust в atomUpdateStatus.
+  const status = document.getElementById('status');
+  const install = document.getElementById('install');
+  document.getElementById('check').addEventListener('click', () => {
+    status.textContent = L.checking; install.hidden = true; send('check_update');
+  });
+  install.addEventListener('click', () => send('update'));
+  window.atomUpdateStatus = (kind, version) => {
+    status.textContent = kind === 'latest' ? L.latest : kind === 'error' ? L.error : '';
+    if (kind === 'ready' || kind === 'available') {
+      install.textContent = kind === 'ready' ? L.ready + version : L.open + ' ' + version;
+      install.hidden = false;
+    }
+  };
+  document.getElementById('openData').addEventListener('click', () => send('open_data'));
+</script>
+</body>
+</html>

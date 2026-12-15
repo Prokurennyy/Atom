@@ -24,7 +24,7 @@ use std::sync::{Arc, RwLock};
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     window::{Window, WindowBuilder},
 };
 use wry::{
@@ -44,8 +44,8 @@ enum UserEvent {
     Title(String),
     /// Сайт хочет открыть новое окно — пока вкладок нет, открываем здесь же.
     OpenHere(String),
-    /// Проверка обновлений закончилась: время проверки и что нашли.
-    UpdateChecked(Option<u64>, Option<updater::Found>),
+    /// Проверка обновлений закончилась: время проверки, что нашли, вручную ли.
+    UpdateChecked(Option<u64>, Option<updater::Found>, bool),
 }
 
 /// Всё, что нужно обработчику команд.
@@ -57,6 +57,7 @@ struct App {
     settings: Arc<RwLock<Settings>>,
     hidden: bool,
     update: Option<updater::Found>,
+    proxy: EventLoopProxy<UserEvent>,
 }
 
 fn main() {
@@ -87,7 +88,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bar_proxy = event_loop.create_proxy();
     let bar = windows_options(WebViewBuilder::new_with_web_context(&mut context))
         .with_bounds(bar_bounds(width))
-        .with_html(pages::bar(&token))
+        .with_html(pages::bar(&token, settings.read().map(|s| s.ui_language().to_string()).unwrap_or_default().as_str()))
         .with_background_color((18, 18, 18, 255))
         .with_ipc_handler(move |req| {
             let _ = bar_proxy.send_event(UserEvent::Message { trusted: true, text: req.into_body() });
@@ -126,7 +127,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .build_as_child(&window)?;
 
-    let mut app = App { window, bar, content, token, settings, hidden: false, update: None };
+    let proxy = event_loop.create_proxy();
+    let mut app = App { window, bar, content, token, settings, hidden: false, update: None, proxy };
 
     // Автообновление: один раз при запуске и не чаще раза в сутки (правило 3).
     let due = app
@@ -135,10 +137,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.auto_update && atom_core::update::is_due(s.last_update_check, updater::now()))
         .unwrap_or(false);
     if due && updater::VERSION != "0.0.0-dev" {
-        let proxy = event_loop.create_proxy();
-        updater::spawn_check(move |checked, found| {
-            let _ = proxy.send_event(UserEvent::UpdateChecked(checked, found));
-        });
+        app.check_updates(false);
     }
 
     event_loop.run(move |event, _, control_flow| {
@@ -155,7 +154,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::PageLoaded) => app.sync_address(),
             Event::UserEvent(UserEvent::Title(title)) => app.on_title(&title),
             Event::UserEvent(UserEvent::OpenHere(url)) => app.open_here(&url),
-            Event::UserEvent(UserEvent::UpdateChecked(checked, found)) => app.on_update_checked(checked, found),
+            Event::UserEvent(UserEvent::UpdateChecked(checked, found, manual)) => app.on_update_checked(checked, found, manual),
             _ => {}
         }
     });
@@ -216,6 +215,21 @@ impl App {
                 let _ = self.content.reload();
             }
             "home" => self.go_home(),
+            "ready" => {
+                // Панель (пере)загрузилась: адрес и кнопка обновления.
+                self.sync_address();
+                self.show_update_button();
+            }
+            "settings" => {
+                let _ = self.content.load_url(pages::SETTINGS_URL);
+            }
+            "set" => self.set_option(arg),
+            "check_update" => self.check_updates(true),
+            "open_data" => {
+                let dir = Settings::dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+            }
             "update" => {
                 if let Some(updater::Found::Ready { installer, .. }) = &self.update {
                     if updater::install(installer).is_ok() {
@@ -239,19 +253,75 @@ impl App {
         }
     }
 
-    fn on_update_checked(&mut self, checked: Option<u64>, found: Option<updater::Found>) {
+    /// Изменение настройки со страницы настроек: `ключ=значение`.
+    fn set_option(&mut self, arg: &str) {
+        let (key, value) = arg.split_once('=').unwrap_or((arg, ""));
+        let mut language_changed = false;
+        if let Ok(mut s) = self.settings.write() {
+            match key {
+                "engine" => match SearchEngine::from_id(value) {
+                    Some(engine) => s.search_engine = Some(engine),
+                    None => return,
+                },
+                "language" => {
+                    s.language = matches!(value, "ru" | "uk" | "en").then(|| value.to_string());
+                    language_changed = true;
+                }
+                "auto_update" => s.auto_update = value == "true",
+                _ => return,
+            }
+            let _ = s.save();
+        }
+        if language_changed {
+            // Перерисовать панель и текущую страницу на новом языке.
+            let _ = self.bar.load_html(&pages::bar(&self.token, &self.language()));
+            let _ = self.content.reload();
+        }
+    }
+
+    fn language(&self) -> String {
+        self.settings.read().map(|s| s.ui_language().to_string()).unwrap_or_default()
+    }
+
+    /// Проверка обновлений в отдельном потоке: при запуске или по кнопке в настройках.
+    fn check_updates(&self, manual: bool) {
+        let proxy = self.proxy.clone();
+        updater::spawn_check(manual, move |checked, found| {
+            let _ = proxy.send_event(UserEvent::UpdateChecked(checked, found, manual));
+        });
+    }
+
+    fn on_update_checked(&mut self, checked: Option<u64>, found: Option<updater::Found>, manual: bool) {
         if let (Some(time), Ok(mut s)) = (checked, self.settings.write()) {
             s.last_update_check = time;
             let _ = s.save();
         }
-        let Some(found) = found else { return };
-        let (version, ready) = match &found {
-            updater::Found::Ready { version, .. } => (version.clone(), true),
-            updater::Found::Available { version, .. } => (version.clone(), false),
+        let (kind, version) = match (&checked, &found) {
+            (None, _) => ("error", String::new()),
+            (Some(_), None) => ("latest", String::new()),
+            (Some(_), Some(updater::Found::Ready { version, .. })) => ("ready", version.clone()),
+            (Some(_), Some(updater::Found::Available { version, .. })) => ("available", version.clone()),
         };
-        let version = serde_json::to_string(&version).unwrap_or_else(|_| "\"\"".into());
+        if manual {
+            let v = serde_json::to_string(&version).unwrap_or_else(|_| "\"\"".into());
+            let _ = self
+                .content
+                .evaluate_script(&format!("window.atomUpdateStatus && atomUpdateStatus('{kind}', {v})"));
+        }
+        if found.is_some() {
+            self.update = found;
+            self.show_update_button();
+        }
+    }
+
+    fn show_update_button(&self) {
+        let (version, ready) = match &self.update {
+            Some(updater::Found::Ready { version, .. }) => (version, true),
+            Some(updater::Found::Available { version, .. }) => (version, false),
+            None => return,
+        };
+        let version = serde_json::to_string(version).unwrap_or_else(|_| "\"\"".into());
         let _ = self.bar.evaluate_script(&format!("window.atom && atom.showUpdate({version}, {ready})"));
-        self.update = Some(found);
     }
 
     /// Адресная строка показывает то, что на самом деле открыто в движке.
