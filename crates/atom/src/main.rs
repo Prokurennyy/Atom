@@ -44,6 +44,7 @@ fn main() -> wry::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("Atom")
+        .with_window_icon(window_icon())
         .with_inner_size(LogicalSize::new(1280.0, 800.0))
         .with_min_inner_size(LogicalSize::new(480.0, 320.0))
         .build(&event_loop)
@@ -146,6 +147,18 @@ fn handle_message(msg: &str, token: &str, settings: &mut Settings, bar: &WebView
         }
         _ => {}
     }
+}
+
+/// Иконка окна и панели задач: берём ту, что вшита в atom.exe (ресурс №1, см. build.rs).
+#[cfg(windows)]
+fn window_icon() -> Option<tao::window::Icon> {
+    use tao::platform::windows::IconExtWindows;
+    tao::window::Icon::from_resource(1, None).ok()
+}
+
+#[cfg(not(windows))]
+fn window_icon() -> Option<tao::window::Icon> {
+    None
 }
 
 fn start_page(token: &str, engine: SearchEngine) -> String {
