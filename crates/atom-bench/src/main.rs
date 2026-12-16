@@ -45,7 +45,7 @@ struct Browser {
 #[derive(Clone, Copy, PartialEq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 enum Kind {
-    Atom { shared_processes: bool },
+    Atom { shared_processes: bool, efficiency: bool },
     Chromium,
 }
 
@@ -186,8 +186,12 @@ mod platform {
         };
         let mut out = Vec::new();
         if let Some(exe) = atom {
-            out.push(Browser { name: "Atom".into(), exe: exe.clone(), kind: Kind::Atom { shared_processes: false } });
-            out.push(Browser { name: "Atom (общие процессы)".into(), exe, kind: Kind::Atom { shared_processes: true } });
+            out.push(Browser { name: "Atom".into(), exe: exe.clone(), kind: Kind::Atom { shared_processes: false, efficiency: true } });
+            // Для разбора: Atom без режима эффективности (ATOM_BENCH_NOECO=1).
+            if std::env::var_os("ATOM_BENCH_NOECO").is_some() {
+                out.push(Browser { name: "Atom (без эконом. Windows)".into(), exe: exe.clone(), kind: Kind::Atom { shared_processes: false, efficiency: false } });
+            }
+            out.push(Browser { name: "Atom (общие процессы)".into(), exe, kind: Kind::Atom { shared_processes: true, efficiency: true } });
         }
         if let Some(exe) = chromium(&["Google", "Chrome", "Application", "chrome.exe"]) {
             out.push(Browser { name: "Chrome".into(), exe, kind: Kind::Chromium });
@@ -204,7 +208,7 @@ mod platform {
         let dir = std::env::temp_dir().join("atom-bench").join(format!("{}-{}", b.name.replace(' ', "_").replace(['(', ')'], ""), std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        if let Kind::Atom { shared_processes } = b.kind {
+        if let Kind::Atom { shared_processes, efficiency } = b.kind {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let mut filters_updated = 0;
             if let Some(src) = env_path("LOCALAPPDATA").map(|d| d.join("Atom").join("filters")) {
@@ -219,7 +223,7 @@ mod platform {
                 }
             }
             let settings = format!(
-                "{{\"search_engine\":\"google\",\"startup\":\"new\",\"auto_update\":false,\"shared_processes\":{shared_processes},\"filters_updated\":{filters_updated}}}"
+                "{{\"search_engine\":\"google\",\"startup\":\"new\",\"auto_update\":false,\"shared_processes\":{shared_processes},\"efficiency\":{efficiency},\"filters_updated\":{filters_updated}}}"
             );
             std::fs::write(dir.join("settings.json"), settings).map_err(|e| e.to_string())?;
         }

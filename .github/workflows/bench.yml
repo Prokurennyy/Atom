@@ -42,6 +42,7 @@ jobs:
         shell: pwsh
         env:
           ATOM_EXE: ${{ github.workspace }}\target\release\atom.exe
+          ATOM_BENCH_NOECO: "1"
         run: |
           "" | .\target\release\atom-bench.exe ${{ inputs.mode }}
           Get-ChildItem target\release\atom-bench-*.md | ForEach-Object { Get-Content $_.FullName -Encoding utf8 }
