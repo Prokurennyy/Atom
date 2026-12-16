@@ -9,5 +9,6 @@ pub mod privacy;
 pub mod session;
 pub mod sleep;
 pub mod store;
+pub mod suggest;
 pub mod settings;
 pub mod update;

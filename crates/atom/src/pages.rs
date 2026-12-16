@@ -35,6 +35,7 @@ const START_HTML: &str = include_str!("../ui/start.html");
 const SETTINGS_HTML: &str = include_str!("../ui/settings.html");
 const MEMORY_HTML: &str = include_str!("../ui/memory.html");
 const MENU_HTML: &str = include_str!("../ui/menu.html");
+const SUGGEST_HTML: &str = include_str!("../ui/suggest.html");
 const HISTORY_HTML: &str = include_str!("../ui/history.html");
 const BOOKMARKS_HTML: &str = include_str!("../ui/bookmarks.html");
 const DOWNLOADS_HTML: &str = include_str!("../ui/downloads.html");
@@ -128,6 +129,10 @@ pub fn menu(token: &str, lang: &str) -> String {
     fill(MENU_HTML, token, lang)
 }
 
+pub fn suggest(token: &str, lang: &str) -> String {
+    fill(SUGGEST_HTML, token, lang)
+}
+
 /// JSON, безопасный для вставки внутрь `<script>`: заголовки сайтов не смогут
 /// закрыть тег и подсунуть свой код во внутреннюю страницу.
 pub fn script_json(value: &serde_json::Value) -> String {
@@ -188,6 +193,9 @@ pub fn serve(req: &Request<Vec<u8>>, token: &str, shared: &Shared) -> Response<C
                 "mem_counter": s.mem_counter,
                 "sleep_minutes": s.sleep_minutes.to_string(),
                 "keep_audio_awake": s.keep_audio_awake,
+                "efficiency": s.efficiency,
+                "sleep_on_low_memory": s.sleep_on_low_memory,
+                "shared_processes": s.shared_processes,
                 "save_passwords": s.save_passwords,
                 "autofill": s.autofill,
                 "history_days": s.history_days.to_string(),

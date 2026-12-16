@@ -12,6 +12,24 @@
 use std::{cell::RefCell, rc::Rc};
 use wry::WebView;
 
+/// Тип процесса движка.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProcKind {
+    Browser,
+    Renderer,
+    Gpu,
+    Utility,
+    Other,
+}
+
+/// Процесс движка и главные кадры (вкладки), которые он обслуживает.
+#[derive(Debug, Clone)]
+pub struct Proc {
+    pub pid: u32,
+    pub kind: ProcKind,
+    pub roots: Vec<u32>,
+}
+
 /// Номер скрипта модулей в движке конкретной веб-панели (чтобы заменить или убрать).
 #[derive(Clone, Default)]
 pub struct ScriptSlot(Rc<RefCell<Option<String>>>);
@@ -25,7 +43,7 @@ pub enum Clear {
 
 #[cfg(windows)]
 mod imp {
-    use super::{Clear, ScriptSlot};
+    use super::{Clear, Proc, ProcKind, ScriptSlot};
     use crate::memory;
     use webview2_com::{
         take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, ClearBrowsingDataCompletedHandler,
@@ -218,9 +236,9 @@ mod imp {
         None
     }
 
-    /// Память процессов страниц по главным кадрам. Асинхронно: `on_done` получает
-    /// пары (главный кадр, байты) и память остальных процессов движка.
-    pub fn frame_memory(view: &WebView, on_done: impl FnOnce(Vec<(u32, u64)>, u64) + 'static) {
+    /// Процессы движка: номер, тип и главные кадры, которые обслуживает процесс страниц.
+    /// Асинхронно: движок отвечает через мгновение.
+    pub fn processes(view: &WebView, on_done: impl FnOnce(Vec<Proc>) + 'static) {
         let env = unsafe {
             view.webview()
                 .cast::<ICoreWebView2_2>()
@@ -229,8 +247,7 @@ mod imp {
         };
         let Ok(env) = env else { return };
         let handler = GetProcessExtendedInfosCompletedHandler::create(Box::new(move |_, collection| {
-            let mut frames: Vec<(u32, u64)> = Vec::new();
-            let mut other = 0u64;
+            let mut out: Vec<Proc> = Vec::new();
             if let Some(collection) = collection {
                 unsafe {
                     let mut count = 0u32;
@@ -242,46 +259,64 @@ mod imp {
                         if info.ProcessId(&mut pid).is_err() || info.Kind(&mut kind).is_err() {
                             continue;
                         }
-                        let bytes = memory::private_working_set(pid as u32);
-                        if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
-                            other += bytes;
-                            continue;
-                        }
+                        let kind = match kind {
+                            COREWEBVIEW2_PROCESS_KIND_BROWSER => ProcKind::Browser,
+                            COREWEBVIEW2_PROCESS_KIND_RENDERER => ProcKind::Renderer,
+                            COREWEBVIEW2_PROCESS_KIND_GPU => ProcKind::Gpu,
+                            COREWEBVIEW2_PROCESS_KIND_UTILITY => ProcKind::Utility,
+                            _ => ProcKind::Other,
+                        };
                         let mut roots: Vec<u32> = Vec::new();
-                        if let Ok(it) = ext.AssociatedFrameInfos().and_then(|f| f.GetIterator()) {
-                            let mut has = BOOL::default();
-                            while it.HasCurrent(&mut has).is_ok() && has.as_bool() {
-                                if let Some(root) = it.GetCurrent().ok().and_then(root_frame_id) {
-                                    if !roots.contains(&root) {
-                                        roots.push(root);
+                        if kind == ProcKind::Renderer {
+                            if let Ok(it) = ext.AssociatedFrameInfos().and_then(|f| f.GetIterator()) {
+                                let mut has = BOOL::default();
+                                while it.HasCurrent(&mut has).is_ok() && has.as_bool() {
+                                    if let Some(root) = it.GetCurrent().ok().and_then(root_frame_id) {
+                                        if !roots.contains(&root) {
+                                            roots.push(root);
+                                        }
+                                    }
+                                    let mut next = BOOL::default();
+                                    if it.MoveNext(&mut next).is_err() || !next.as_bool() {
+                                        break;
                                     }
                                 }
-                                let mut next = BOOL::default();
-                                if it.MoveNext(&mut next).is_err() || !next.as_bool() {
-                                    break;
-                                }
                             }
                         }
-                        if roots.is_empty() {
-                            other += bytes; // запасной процесс без страниц
-                        } else {
-                            let share = bytes / roots.len() as u64;
-                            for root in roots {
-                                match frames.iter_mut().find(|(id, _)| *id == root) {
-                                    Some((_, b)) => *b += share,
-                                    None => frames.push((root, share)),
-                                }
-                            }
-                        }
+                        out.push(Proc { pid: pid as u32, kind, roots });
                     }
                 }
             }
-            on_done(frames, other);
+            on_done(out);
             Ok(())
         }));
         unsafe {
             let _ = env.GetProcessExtendedInfos(&handler);
         }
+    }
+
+    /// Память процессов страниц по главным кадрам. Асинхронно: `on_done` получает
+    /// пары (главный кадр, байты) и память остальных процессов движка.
+    pub fn frame_memory(view: &WebView, on_done: impl FnOnce(Vec<(u32, u64)>, u64) + 'static) {
+        processes(view, move |procs| {
+            let mut frames: Vec<(u32, u64)> = Vec::new();
+            let mut other = 0u64;
+            for p in procs {
+                let bytes = memory::private_working_set(p.pid);
+                if p.kind != ProcKind::Renderer || p.roots.is_empty() {
+                    other += bytes; // движок, видеокарта, служебные и запасной процесс без страниц
+                    continue;
+                }
+                let share = bytes / p.roots.len() as u64;
+                for root in p.roots {
+                    match frames.iter_mut().find(|(id, _)| *id == root) {
+                        Some((_, b)) => *b += share,
+                        None => frames.push((root, share)),
+                    }
+                }
+            }
+            on_done(frames, other);
+        });
     }
 }
 
@@ -290,8 +325,9 @@ pub use imp::*;
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{Clear, ScriptSlot};
+    use super::{Clear, Proc, ScriptSlot};
     use wry::WebView;
+    pub fn processes(_: &WebView, _: impl FnOnce(Vec<Proc>) + 'static) {}
     pub fn set_document_script(_: &WebView, _: &str, _: &ScriptSlot) {}
     pub fn install_blocker(_: &WebView, _: impl Fn(&str, &'static str, &str) -> bool + 'static) {}
     pub fn set_blocking(_: &WebView, _: bool) {}

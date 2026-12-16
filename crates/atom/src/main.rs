@@ -17,6 +17,7 @@ mod fatal;
 mod memory;
 mod modules;
 mod pages;
+mod power;
 mod updater;
 
 use atom_core::{
@@ -29,6 +30,7 @@ use atom_core::{
     settings::{SearchEngine, Settings},
     sleep::{self, Stage, Step},
     store,
+    suggest::{self, Suggestion},
 };
 use pages::{Download, Shared};
 use std::{
@@ -85,6 +87,10 @@ enum UserEvent {
     NavDone(u64, bool, bool),
     /// Движок блокировки готов; со временем обновления списков, если их скачали.
     FiltersReady(Arc<Blocker>, Option<u64>),
+    /// Список процессов движка — для режима эффективности.
+    Processes(Vec<engine::Proc>),
+    /// Windows сообщила, что памяти мало.
+    LowMemory,
 }
 
 /// Что знают о вкладке обработчики движка (они живут вне главного цикла).
@@ -148,6 +154,8 @@ impl Tab {
 enum PopupKind {
     Memory,
     Menu,
+    /// Подсказки адресной строки.
+    Suggest,
 }
 
 struct App {
@@ -175,6 +183,13 @@ struct App {
     /// Когда обновить щит на панели (счётчик заблокированного), не чаще 3 раз в секунду.
     shield_at: Option<Instant>,
     filters_loading: bool,
+    /// Подсказки адресной строки: список, выбранная строка, где показать (x, ширина).
+    suggestions: Vec<Suggestion>,
+    suggest_sel: i64,
+    suggest_at: (f64, f64),
+    /// Когда закрыть подсказки после ухода фокуса из адресной строки.
+    suggest_close_at: Option<Instant>,
+    low_memory_watch: bool,
 }
 
 fn main() {
@@ -266,7 +281,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         module_js: String::new(),
         shield_at: None,
         filters_loading: false,
+        suggestions: Vec::new(),
+        suggest_sel: -1,
+        suggest_at: (0.0, 0.0),
+        suggest_close_at: None,
+        low_memory_watch: false,
     };
+    if settings.sleep_on_low_memory {
+        app.start_low_memory_watch();
+    }
     app.module_js = app.build_module_js();
     // Блокировка рекламы: движок грузится в фоне, только если модуль включён (правило 2).
     if settings.adblock {
@@ -276,7 +299,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Вкладки: первый запуск — приветствие; иначе прошлый сеанс (все спят, грузится
     // только активная — ленивый запуск); иначе новая вкладка.
-    if settings.is_first_run() {
+    // Адреса из командной строки (Atom как браузер по умолчанию, замеры atom-bench).
+    let cli_urls: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with("--"))
+        .filter_map(|a| omnibox::resolve(&a, settings.engine()))
+        .collect();
+    if !cli_urls.is_empty() {
+        for (i, url) in cli_urls.iter().enumerate() {
+            app.new_tab(url, i == 0, false);
+        }
+    } else if settings.is_first_run() {
         app.new_tab(pages::WELCOME_URL, true, false);
     } else if !session.tabs.is_empty() {
         for saved in &session.tabs {
@@ -345,6 +378,12 @@ impl App {
                 }
             }
             UserEvent::NavDone(id, ok, cancelled) => self.on_nav_done(id, ok, cancelled),
+            UserEvent::Processes(procs) => self.on_processes(procs),
+            UserEvent::LowMemory => {
+                if self.shared.settings().sleep_on_low_memory {
+                    self.unload_background();
+                }
+            }
             UserEvent::FiltersReady(blocker, updated) => {
                 self.filters_loading = false;
                 if let Some(time) = updated {
@@ -365,6 +404,10 @@ impl App {
         if now >= self.next_mem_poll {
             self.poll_memory();
         }
+        if self.suggest_close_at.is_some_and(|t| now >= t) {
+            self.suggest_close_at = None;
+            self.close_suggest();
+        }
         if self.shield_at.is_some_and(|t| now >= t) {
             self.shield_at = None;
             self.push_shield();
@@ -373,7 +416,7 @@ impl App {
     }
 
     fn control_flow(&self) -> ControlFlow {
-        let mut next: Option<Instant> = self.tabs.iter().filter_map(|t| t.next_check).chain(self.shield_at).min();
+        let mut next: Option<Instant> = self.tabs.iter().filter_map(|t| t.next_check).chain(self.shield_at).chain(self.suggest_close_at).min();
         if self.mem_counter_on() && !self.hidden {
             next = Some(next.map_or(self.next_mem_poll, |n| n.min(self.next_mem_poll)));
         }
@@ -425,7 +468,22 @@ impl App {
                 self.push_shield();
                 self.next_mem_poll = Instant::now();
             }
+            "suggest" => self.on_suggest(arg),
+            "suggest_sel" => {
+                self.suggest_sel = arg.parse().unwrap_or(-1);
+                self.push_suggest_popup();
+            }
+            "suggest_blur" => self.suggest_close_at = Some(Instant::now() + Duration::from_millis(250)),
+            "suggest_ready" => self.push_suggest_popup(),
+            "go_url" => {
+                self.close_suggest();
+                let _ = self.bar.evaluate_script("window.atom && atom.blurAddress()");
+                if arg.starts_with("https://") || arg.starts_with("http://") {
+                    self.navigate_active(arg);
+                }
+            }
             "go" => {
+                self.close_suggest();
                 let engine = self.shared.settings().engine();
                 if let Some(url) = omnibox::resolve(arg, engine) {
                     self.navigate_active(&url);
@@ -720,6 +778,8 @@ impl App {
         self.update_window_title();
         self.push_tabs();
         self.save_session();
+        self.check_memory_pressure();
+        self.apply_efficiency();
     }
 
     fn close_tab(&mut self, id: u64) {
@@ -769,6 +829,7 @@ impl App {
         let now = Instant::now();
         let s = self.shared.settings();
         let mut changed = false;
+        let mut any_due = false;
         for t in &mut self.tabs {
             if t.id == self.active {
                 continue;
@@ -777,6 +838,7 @@ impl App {
             if when > now {
                 continue;
             }
+            any_due = true;
             let audio = t.view.as_ref().is_some_and(engine::playing_audio);
             changed |= audio != t.audio;
             t.audio = audio;
@@ -802,6 +864,10 @@ impl App {
         }
         if changed {
             self.push_tabs();
+        }
+        if any_due {
+            self.check_memory_pressure();
+            self.apply_efficiency();
         }
     }
 
@@ -965,6 +1031,7 @@ impl App {
             if !minimized {
                 self.next_mem_poll = Instant::now();
             }
+            self.apply_efficiency();
         }
         if !minimized {
             let (w, h) = logical_size(&self.window);
@@ -1030,6 +1097,7 @@ impl App {
         }
         if changed {
             self.push_tabs();
+            self.apply_efficiency(); // звук начался или кончился
         }
         if memory_open {
             let proxy = self.proxy.clone();
@@ -1095,12 +1163,13 @@ impl App {
         let html = match kind {
             PopupKind::Memory => pages::memory(&self.token, &lang),
             PopupKind::Menu => pages::menu(&self.token, &lang),
+            PopupKind::Suggest => pages::suggest(&self.token, &lang),
         };
         let args = pages::STARTED_ARGS.get().cloned().unwrap_or_default();
         let proxy = self.proxy.clone();
         let rows = self.tabs.len() + 2;
         let popup = windows_options(WebViewBuilder::new_with_web_context(&mut self.context), &args, Theme::Dark)
-            .with_bounds(popup_bounds(w, kind, rows))
+            .with_bounds(if kind == PopupKind::Suggest { self.suggest_bounds() } else { popup_bounds(w, kind, rows) })
             .with_html(html)
             .with_background_color((10, 10, 10, 255))
             .with_ipc_handler(move |req| {
@@ -1108,11 +1177,14 @@ impl App {
             })
             .build_as_child(&self.window);
         if let Ok(popup) = popup {
-            let _ = popup.focus();
+            if kind != PopupKind::Suggest {
+                let _ = popup.focus(); // подсказки фокус не забирают: человек печатает
+            }
             self.popup = Some((kind, popup));
             let js = match kind {
                 PopupKind::Memory => "atom.setMemoryOpen(true)",
                 PopupKind::Menu => "atom.setMenuOpen(true)",
+                PopupKind::Suggest => "0",
             };
             let _ = self.bar.evaluate_script(&format!("window.atom && {js}"));
             if kind == PopupKind::Memory {
@@ -1122,11 +1194,142 @@ impl App {
     }
 
     fn close_popup(&mut self) {
-        if self.popup.take().is_some() {
+        if let Some((kind, _)) = self.popup.take() {
+            if kind == PopupKind::Suggest {
+                self.suggestions.clear();
+                return; // фокус остаётся в адресной строке
+            }
             let _ = self.bar.evaluate_script("window.atom && (atom.setMemoryOpen(false), atom.setMenuOpen(false))");
             self.with_active_view(|v| {
                 let _ = v.focus();
             });
+        }
+    }
+
+    // ───────────────────────── подсказки адресной строки ─────────────────────────
+
+    /// Набранный текст: `x,ширина|текст`. Пусто — убрать подсказки.
+    fn on_suggest(&mut self, arg: &str) {
+        let (geo, text) = arg.split_once('|').unwrap_or(("", arg));
+        if let Some((x, w)) = geo.split_once(',') {
+            self.suggest_at = (x.parse().unwrap_or(0.0), w.parse().unwrap_or(400.0));
+        }
+        self.suggest_close_at = None;
+        self.suggest_sel = -1;
+        let list = if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            let marks = self.shared.bookmarks.lock().map(|b| b.items().to_vec()).unwrap_or_default();
+            self.shared.history.lock().map(|h| suggest::suggest(text, &marks, h.visits(), store::now(), 6)).unwrap_or_default()
+        };
+        if list.is_empty() {
+            self.close_suggest();
+            return;
+        }
+        self.suggestions = list;
+        let data = serde_json::to_value(&self.suggestions).unwrap_or_default();
+        let _ = self.bar.evaluate_script(&format!("window.atom && atom.setSuggest({})", pages::script_json(&data)));
+        if matches!(self.popup, Some((PopupKind::Suggest, _))) {
+            self.push_suggest_popup();
+        } else {
+            // Список покажет сама страница подсказок, когда загрузится (suggest_ready).
+            self.toggle_popup(PopupKind::Suggest);
+        }
+    }
+
+    fn suggest_bounds(&self) -> Rect {
+        let n = self.suggestions.len().max(1) as f64;
+        let (x, w) = self.suggest_at;
+        Rect {
+            position: LogicalPosition::new(x.max(0.0), BAR_HEIGHT + 2.0).into(),
+            size: ViewSize::new(w.max(280.0), 14.0 + 48.0 * n).into(),
+        }
+    }
+
+    fn push_suggest_popup(&self) {
+        if let Some((PopupKind::Suggest, popup)) = &self.popup {
+            let data = serde_json::to_value(&self.suggestions).unwrap_or_default();
+            let _ = popup.set_bounds(self.suggest_bounds());
+            let _ = popup.evaluate_script(&format!("window.atomSuggest && atomSuggest({}, {})", pages::script_json(&data), self.suggest_sel));
+        }
+    }
+
+    fn close_suggest(&mut self) {
+        if matches!(self.popup, Some((PopupKind::Suggest, _))) {
+            self.close_popup();
+        }
+        self.suggestions.clear();
+        let _ = self.bar.evaluate_script("window.atom && atom.setSuggest([])");
+    }
+
+    // ───────────────────────── режим эффективности и нехватка памяти ─────────────────────────
+
+    /// Запросить процессы движка и решить, кому включить режим эффективности.
+    fn apply_efficiency(&self) {
+        let proxy = self.proxy.clone();
+        engine::processes(&self.bar, move |procs| {
+            let _ = proxy.send_event(UserEvent::Processes(procs));
+        });
+    }
+
+    /// Свёрнутый Atom — экономичный режим всем процессам, кроме тех, что играют звук.
+    /// Окно открыто — только процессам страниц, где все вкладки в фоне.
+    fn on_processes(&mut self, procs: Vec<engine::Proc>) {
+        let s = self.shared.settings();
+        let audio_frames: Vec<u32> = self.tabs.iter().filter(|t| t.audio).filter_map(|t| t.frame_id).collect();
+        let any_audio = !audio_frames.is_empty();
+        let background = |frame: &u32| {
+            self.tabs.iter().any(|t| t.frame_id == Some(*frame) && t.id != self.active && t.view.is_some() && !t.audio)
+        };
+        power::set_eco(std::process::id(), s.efficiency && self.hidden);
+        for p in &procs {
+            let eco = s.efficiency
+                && match p.kind {
+                    engine::ProcKind::Renderer => {
+                        let plays = p.roots.iter().any(|r| audio_frames.contains(r));
+                        !plays && (self.hidden || (!p.roots.is_empty() && p.roots.iter().all(background)))
+                    }
+                    // Звук идёт через движок и служебный процесс — их не трогаем, пока играет.
+                    _ => self.hidden && !any_audio,
+                };
+            power::set_eco(p.pid, eco);
+        }
+    }
+
+    fn start_low_memory_watch(&mut self) {
+        if self.low_memory_watch {
+            return;
+        }
+        self.low_memory_watch = true;
+        let proxy = self.proxy.clone();
+        power::spawn_low_memory_watch(move || {
+            let _ = proxy.send_event(UserEvent::LowMemory);
+        });
+    }
+
+    /// Памяти в системе мало (занято больше 88%)? Тогда усыпить фоновые вкладки сразу.
+    fn check_memory_pressure(&mut self) {
+        if self.shared.settings().sleep_on_low_memory && power::memory_load() >= power::PRESSURE_PERCENT {
+            self.unload_background();
+        }
+    }
+
+    /// Выгрузить все фоновые вкладки (кроме играющих звук, если так настроено).
+    fn unload_background(&mut self) {
+        let keep_audio = self.shared.settings().keep_audio_awake;
+        let mut changed = false;
+        for t in &mut self.tabs {
+            if t.id == self.active || t.view.is_none() || (keep_audio && t.audio) {
+                continue;
+            }
+            t.view = None;
+            t.stage = Stage::Asleep;
+            t.next_check = None;
+            t.mem = 0;
+            changed = true;
+        }
+        if changed {
+            self.push_tabs();
         }
     }
 
@@ -1248,6 +1451,9 @@ impl App {
             "sponsorblock" => s.sponsorblock = on,
             "click_to_load" => s.click_to_load = on,
             "user_scripts" => s.user_scripts = on,
+            "efficiency" => s.efficiency = on,
+            "sleep_on_low_memory" => s.sleep_on_low_memory = on,
+            "shared_processes" => s.shared_processes = on,
             _ => known = false,
         });
         if !known {
@@ -1297,6 +1503,13 @@ impl App {
                 self.push_shield();
             }
             "cookie_banners" | "yt_ads" | "yt_shorts" | "sponsorblock" | "click_to_load" | "user_scripts" => self.apply_modules(),
+            "efficiency" => self.apply_efficiency(),
+            "sleep_on_low_memory" => {
+                if on {
+                    self.start_low_memory_watch();
+                    self.check_memory_pressure();
+                }
+            }
             "sleep_minutes" | "keep_audio_awake" => {
                 // Пересчитать расписание сна фоновых вкладок по новым правилам.
                 let now = Instant::now();

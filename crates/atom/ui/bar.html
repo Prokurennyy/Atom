@@ -101,9 +101,27 @@
   let shown = '';
 
   addr.addEventListener('focus', () => addr.select());
+  // Подсказки: при наборе Rust ищет по истории и закладкам и показывает список под строкой.
+  let sugg = [], sel = -1, typed = '', timer = 0;
+  const askSuggest = () => {
+    const r = addr.closest('label').getBoundingClientRect();
+    send('suggest', Math.round(r.left) + ',' + Math.round(r.width) + '|' + addr.value);
+  };
+  addr.addEventListener('input', () => { typed = addr.value; sel = -1; clearTimeout(timer); timer = setTimeout(askSuggest, 60); });
+  addr.addEventListener('blur', () => { if (sugg.length) send('suggest_blur'); });
   addr.addEventListener('keydown', (e) => {
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && sugg.length) {
+      e.preventDefault();
+      sel = e.key === 'ArrowDown' ? Math.min(sel + 1, sugg.length - 1) : Math.max(sel - 1, -1);
+      addr.value = sel >= 0 ? sugg[sel].url : typed;
+      send('suggest_sel', sel);
+      return;
+    }
     if (e.key === 'Enter' && addr.value.trim()) { send('go', addr.value); addr.blur(); }
-    if (e.key === 'Escape') { addr.value = shown; addr.blur(); send('popup_close'); }
+    if (e.key === 'Escape') {
+      if (sugg.length) { addr.value = typed; send('suggest', '|'); return; }
+      addr.value = shown; addr.blur(); send('popup_close');
+    }
   });
   for (const id of ['back', 'forward', 'reload', 'tab_new', 'star', 'shield', 'mem', 'menu', 'downloads', 'update']) {
     $(id).addEventListener('click', () => send(id));
@@ -194,7 +212,9 @@
       $('updateText').textContent = (ready ? T.ready : T.avail) + version;
       $('update').style.display = 'inline-flex';
     },
-    focus() { addr.focus(); addr.select(); }
+    focus() { addr.focus(); addr.select(); },
+    setSuggest(list) { sugg = list; sel = -1; },
+    blurAddress() { addr.blur(); }
   };
   send('ready');
 </script>

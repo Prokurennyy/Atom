@@ -53,6 +53,12 @@ pub struct Settings {
     pub sleep_minutes: u32,
     /// Не усыплять вкладки, которые играют звук.
     pub keep_audio_awake: bool,
+    /// Режим эффективности Windows (EcoQoS) для свёрнутого Atom и замороженных вкладок.
+    pub efficiency: bool,
+    /// Усыплять фоновые вкладки сразу, когда Windows не хватает памяти.
+    pub sleep_on_low_memory: bool,
+    /// Вкладки делят процессы страниц: меньше памяти, слабее изоляция сайтов.
+    pub shared_processes: bool,
     /// При запуске: `restore` — вкладки прошлого сеанса, `new` — новая вкладка.
     pub startup: String,
     /// Сколько дней хранить историю. 0 — всегда.
@@ -100,6 +106,9 @@ impl Default for Settings {
             mem_counter: true,
             sleep_minutes: 5,
             keep_audio_awake: true,
+            efficiency: true,
+            sleep_on_low_memory: true,
+            shared_processes: false,
             startup: "restore".into(),
             history_days: 90,
             save_passwords: true,
@@ -165,6 +174,9 @@ impl Settings {
         if self.dark_mode() == "all" {
             args.push_str(" --enable-features=WebContentsForceDark");
         }
+        if self.shared_processes {
+            args.push_str(" --renderer-process-limit=4 --disable-site-isolation-trials");
+        }
         args
     }
 
@@ -175,6 +187,10 @@ impl Settings {
     /// Папка данных Atom: `%LOCALAPPDATA%\Atom`. Никогда не папка с exe —
     /// туда может не быть прав на запись (например, Program Files).
     pub fn dir() -> PathBuf {
+        // Другая папка данных — для замеров atom-bench с чистым профилем.
+        if let Some(dir) = std::env::var_os("ATOM_DATA_DIR").filter(|d| !d.is_empty()) {
+            return PathBuf::from(dir);
+        }
         std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("APPDATA"))
             .map(PathBuf::from)
