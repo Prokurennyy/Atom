@@ -49,6 +49,8 @@
     font-variant-numeric: tabular-nums; display: none; }
   #mem { border: 1px solid #2a2a2a; }
   #shield { color: #e6e6e6; }
+  [hidden] { display: none !important; }
+  #safe { border: 1px solid #555; color: #fff; font-size: 12px; cursor: default; }
   #shield.off { color: #8a8a8a; }
   #shield.off .slash { display: inline; }
   #shield .slash { display: none; }
@@ -79,6 +81,7 @@
   </label>
   <button class="pill" id="update"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12M6 10l6 6 6-6M5 20h14"/></svg><span id="updateText"></span></button>
   <button id="downloads" style="display:none"><span id="dl" style="display:inline-flex"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg></span></button>
+  <span class="pill" id="safe" hidden></span>
   <button class="pill" id="shield"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6z"/><path class="slash" d="M4 4l16 16"/></svg><span id="shieldText"></span></button>
   <button class="pill" id="mem"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="10" rx="1.5"/><path d="M8 7V4M12 7V4M16 7V4M8 20v-3M12 20v-3M16 20v-3"/></svg><span id="memText"></span></button>
   <button id="menu"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="12" cy="19" r="1.7"/></svg></button>
@@ -89,13 +92,13 @@
   const LANG = ('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2);
   const L = ({
     ru: { addr: 'Введите адрес или запрос', newTab: 'Новая вкладка', close: 'Закрыть вкладку', star: 'Добавить в закладки', unstar: 'Убрать из закладок',
-      back: 'Назад', forward: 'Вперёд', reload: 'Обновить', menu: 'Меню', mem: 'Память', dl: 'Загрузки', ready: 'Обновить до ', avail: 'Есть версия ', mb: 'МБ', asleep: 'спит', shieldOn: 'Заблокировано рекламы и трекеров на этой странице. Нажми, если сайт сломался: блокировка выключится на этом сайте', shieldOff: 'Блокировка выключена на этом сайте. Нажми, чтобы включить', off: 'выкл' },
+      back: 'Назад', forward: 'Вперёд', reload: 'Обновить', menu: 'Меню', mem: 'Память', dl: 'Загрузки', ready: 'Обновить до ', avail: 'Есть версия ', mb: 'МБ', asleep: 'спит', shieldOn: 'Заблокировано рекламы и трекеров на этой странице. Нажми, если сайт сломался: блокировка выключится на этом сайте', shieldOff: 'Блокировка выключена на этом сайте. Нажми, чтобы включить', off: 'выкл', safe: 'Безопасный режим', safeHint: 'Atom трижды подряд не смог нормально запуститься. Модули и эксперименты выключены, прошлые вкладки не открыты (они сохранены), обновления проверяются сразу. Следующий запуск — обычный' },
     uk: { addr: 'Введіть адресу або запит', newTab: 'Нова вкладка', close: 'Закрити вкладку', star: 'Додати до закладок', unstar: 'Прибрати із закладок',
-      back: 'Назад', forward: 'Вперед', reload: 'Оновити', menu: 'Меню', mem: 'Пам’ять', dl: 'Завантаження', ready: 'Оновити до ', avail: 'Є версія ', mb: 'МБ', asleep: 'спить', shieldOn: 'Заблоковано реклами й трекерів на цій сторінці. Натисни, якщо сайт зламався: блокування вимкнеться на цьому сайті', shieldOff: 'Блокування вимкнене на цьому сайті. Натисни, щоб увімкнути', off: 'вимк' },
+      back: 'Назад', forward: 'Вперед', reload: 'Оновити', menu: 'Меню', mem: 'Пам’ять', dl: 'Завантаження', ready: 'Оновити до ', avail: 'Є версія ', mb: 'МБ', asleep: 'спить', shieldOn: 'Заблоковано реклами й трекерів на цій сторінці. Натисни, якщо сайт зламався: блокування вимкнеться на цьому сайті', shieldOff: 'Блокування вимкнене на цьому сайті. Натисни, щоб увімкнути', off: 'вимк', safe: 'Безпечний режим', safeHint: 'Atom тричі поспіль не зміг нормально запуститися. Модулі й експерименти вимкнено, минулі вкладки не відкрито (їх збережено), оновлення перевіряються одразу. Наступний запуск — звичайний' },
     en: { addr: 'Enter address or search', newTab: 'New tab', close: 'Close tab', star: 'Bookmark this page', unstar: 'Remove bookmark',
-      back: 'Back', forward: 'Forward', reload: 'Reload', menu: 'Menu', mem: 'Memory', dl: 'Downloads', ready: 'Update to ', avail: 'Version available: ', mb: 'MB', asleep: 'asleep', shieldOn: 'Ads and trackers blocked on this page. Click if the site broke: blocking turns off for this site', shieldOff: 'Blocking is off for this site. Click to turn it on', off: 'off' }
+      back: 'Back', forward: 'Forward', reload: 'Reload', menu: 'Menu', mem: 'Memory', dl: 'Downloads', ready: 'Update to ', avail: 'Version available: ', mb: 'MB', asleep: 'asleep', shieldOn: 'Ads and trackers blocked on this page. Click if the site broke: blocking turns off for this site', shieldOff: 'Blocking is off for this site. Click to turn it on', off: 'off', safe: 'Safe mode', safeHint: 'Atom failed to start normally three times in a row. Modules and experiments are off, previous tabs are not opened (they are kept), updates are checked right away. The next start is normal' }
   })[LANG] || null;
-  const T = L || { addr: 'Enter address or search', newTab: 'New tab', close: 'Close tab', star: 'Bookmark', unstar: 'Remove bookmark', back: 'Back', forward: 'Forward', reload: 'Reload', menu: 'Menu', mem: 'Memory', dl: 'Downloads', ready: 'Update to ', avail: 'Version available: ', mb: 'MB', asleep: 'asleep', shieldOn: 'Ads and trackers blocked on this page. Click if the site broke: blocking turns off for this site', shieldOff: 'Blocking is off for this site. Click to turn it on', off: 'off' };
+  const T = L || { addr: 'Enter address or search', newTab: 'New tab', close: 'Close tab', star: 'Bookmark', unstar: 'Remove bookmark', back: 'Back', forward: 'Forward', reload: 'Reload', menu: 'Menu', mem: 'Memory', dl: 'Downloads', ready: 'Update to ', avail: 'Version available: ', mb: 'MB', asleep: 'asleep', shieldOn: 'Ads and trackers blocked on this page. Click if the site broke: blocking turns off for this site', shieldOff: 'Blocking is off for this site. Click to turn it on', off: 'off', safe: 'Safe mode', safeHint: 'Atom failed to start normally three times in a row. Modules and experiments are off, previous tabs are not opened (they are kept), updates are checked right away. The next start is normal' };
   const $ = (id) => document.getElementById(id);
   const addr = $('addr');
   addr.placeholder = T.addr;
@@ -218,6 +221,12 @@
       $('shieldText').textContent = state.off ? T.off : state.n.toLocaleString();
       s.title = state.off ? T.shieldOff : T.shieldOn;
       s.setAttribute('aria-label', s.title);
+    },
+    setSafeMode(on) {
+      const s = $('safe');
+      s.hidden = !on;
+      s.textContent = T.safe;
+      s.title = T.safeHint;
     },
     setMemoryOpen(open) { $('mem').classList.toggle('open', open); },
     setMenuOpen(open) { $('menu').classList.toggle('open', open); },

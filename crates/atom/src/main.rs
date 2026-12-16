@@ -24,7 +24,9 @@ mod updater;
 use atom_core::{
     bookmarks::Bookmarks,
     filters::{self, Blocker},
-    privacy,
+    ipc::{self, Key, PendingKey, RateLimit, Signal},
+    launch::{self, Launch},
+    navigation::{self, Nav},
     history::History,
     omnibox,
     session::{SavedTab, SavedWindow, Session},
@@ -80,7 +82,7 @@ enum UserEvent {
     Title(u64, String),
     /// Сайт хочет открыть новое окно — открываем вкладку.
     OpenTab(String),
-    DownloadStarted(String, PathBuf),
+    DownloadStarted(u64, String, PathBuf),
     DownloadFinished(String, Option<PathBuf>, bool),
     UpdateChecked(Option<u64>, Option<updater::Found>, bool),
     /// Память страниц по главным кадрам и память остальных процессов движка.
@@ -91,8 +93,10 @@ enum UserEvent {
     Redirect(u64, String),
     /// Навигация закончилась: успех, отменена.
     NavDone(u64, bool, bool),
-    /// Движок блокировки готов; со временем обновления списков, если их скачали.
-    FiltersReady(Arc<Blocker>, Option<u64>),
+    /// Загрузка движка блокировки закончилась (готов или не удалось).
+    Filters(modules::FilterEvent),
+    /// Горячая клавиша вкладок, пойманная движком на вкладке.
+    Key(u64, Key),
     /// Windows сообщила, что памяти мало.
     LowMemory,
     /// Шаг проверочного режима (только в CI, см. `testhooks.rs`), раз в 100 мс.
@@ -108,6 +112,10 @@ struct TabNet {
     main_url: Mutex<String>,
     /// HTTP-адрес, который мы перевели на HTTPS: если HTTPS не откроется — вернёмся.
     upgraded: Mutex<Option<String>>,
+    /// Номер документа: растёт с каждым переходом главного кадра.
+    doc_seq: AtomicU32,
+    /// Нажатие, которое движок видел и которое страница может подтвердить (Ctrl+H…).
+    pending_key: Mutex<PendingKey>,
 }
 
 struct Tab {
@@ -131,6 +139,15 @@ struct Tab {
     script: engine::ScriptSlot,
     /// Исключения и запрет общих правил для скрытия рекламы на текущей странице.
     cosmetic: Option<(HashSet<String>, bool)>,
+    /// Лимит сигналов от страницы.
+    limit: RateLimit,
+    /// Документ, для которого уже отдан CSS (`!css`) и общие правила (`!cls`): раз на документ.
+    css_seq: u32,
+    cls_seq: u32,
+    /// Документ, на котором есть несохранённый ввод.
+    dirty_seq: Option<u32>,
+    /// Когда вкладка последний раз играла звук.
+    last_audio: Option<Instant>,
 }
 
 impl Tab {
@@ -152,6 +169,11 @@ impl Tab {
             net: Arc::new(TabNet::default()),
             script: engine::ScriptSlot::default(),
             cosmetic: None,
+            limit: RateLimit::default(),
+            css_seq: u32::MAX,
+            cls_seq: u32::MAX,
+            dirty_seq: None,
+            last_audio: None,
         }
     }
 }
@@ -198,13 +220,31 @@ struct App {
     low_memory_watch: bool,
     /// Запрос памяти по вкладкам уже ушёл в движок — второй не шлём.
     mem_detail_pending: bool,
+    /// Когда отметить запуск удачным (20 секунд работы).
+    launch_ok_at: Option<Instant>,
 }
 
 fn main() {
     fatal::install_panic_hook();
+    fatal::install_native_crash_log();
     if let Err(err) = run() {
         fatal::show_startup_error(&err.to_string());
     }
+}
+
+/// Миллисекунды с начала эпохи — для лимитов IPC и подтверждения клавиш.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Отметка «идёт запрос памяти по вкладкам». Если Atom упал во время запроса, при
+/// следующем запуске отметка на месте — эксперимент выключается сам (K2).
+fn mem_probe_path() -> PathBuf {
+    Settings::dir().join("mem-per-tab.pending")
+}
+
+fn launch_path() -> PathBuf {
+    Settings::dir().join("launch.json")
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -214,7 +254,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(Duration::from_millis(1500));
     }
     let dir = Settings::dir();
-    let settings = Settings::load();
+    // Три неудачных запуска подряд — этот запуск в безопасном режиме (K4).
+    let safe_mode = Launch::begin(&launch_path(), updater::VERSION).safe_mode;
+    let mut settings = Settings::load();
+    if mem_probe_path().exists() {
+        let _ = std::fs::remove_file(mem_probe_path());
+        if settings.mem_per_tab {
+            settings.mem_per_tab = false; // прошлый запуск упал во время запроса — выключаем
+            let _ = settings.save();
+        }
+    }
     let shared = Arc::new(Shared {
         history: Mutex::new(History::open(&dir.join("history.jsonl"), settings.history_days, store::now())),
         bookmarks: Mutex::new(Bookmarks::open(&dir.join("bookmarks.json"))),
@@ -222,14 +271,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         settings: RwLock::new(settings.clone()),
         blocker: RwLock::new(None),
         http_ok: Mutex::new(HashSet::new()),
+        filters_failed: std::sync::atomic::AtomicBool::new(false),
+        safe_mode,
     });
     let mut session: Session = store::load_json(&dir.join("session.json"));
-    if !settings.restore_session() {
-        session.tabs.clear();
+    if !settings.restore_session() || safe_mode {
+        session.tabs.clear(); // в безопасном режиме сеанс не открываем, но и не стираем
     }
 
     let token = pages::new_token();
-    let browser_args = settings.browser_args();
+    // В безопасном режиме движок запускается с настройками по умолчанию.
+    let browser_args = if safe_mode { Settings::default().browser_args() } else { settings.browser_args() };
     let _ = pages::STARTED_ARGS.set(browser_args.clone());
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -295,13 +347,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         suggest_close_at: None,
         low_memory_watch: false,
         mem_detail_pending: false,
+        launch_ok_at: Some(Instant::now() + Duration::from_secs(launch::OK_AFTER_SECS)),
     };
     if settings.sleep_on_low_memory {
         app.start_low_memory_watch();
     }
     app.module_js = app.build_module_js();
     // Блокировка рекламы: движок грузится в фоне, только если модуль включён (правило 2).
-    if settings.adblock {
+    if settings.adblock && !safe_mode {
         app.ensure_filters();
     }
     engine::configure_profile(&app.bar, settings.save_passwords, settings.autofill);
@@ -334,7 +387,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Автообновление: один раз при запуске и не чаще раза в сутки (правило 3).
-    if settings.auto_update && atom_core::update::is_due(settings.last_update_check, updater::now()) && updater::VERSION != "0.0.0-dev" {
+    // В безопасном режиме — сразу и без условий: исправленная версия может уже выйти.
+    if safe_mode {
+        app.check_updates(true);
+    } else if settings.auto_update && atom_core::update::is_due(settings.last_update_check, updater::now()) && updater::VERSION != "0.0.0-dev" {
         app.check_updates(false);
     }
 
@@ -353,6 +409,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.run(move |event, _, control_flow| {
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                Launch::mark_ok(&launch_path()); // обычное закрытие — не сбой
                 app.remember_window();
                 app.save_session();
                 *control_flow = ControlFlow::Exit;
@@ -384,7 +441,8 @@ impl App {
                     self.new_tab(&url, true, true);
                 }
             }
-            UserEvent::DownloadStarted(url, path) => self.on_download_started(url, path),
+            UserEvent::DownloadStarted(tab, url, path) => self.on_download_started(tab, url, path),
+            UserEvent::Key(_, key) => self.on_key(&key.name()),
             UserEvent::DownloadFinished(url, path, ok) => self.on_download_finished(url, path, ok),
             UserEvent::UpdateChecked(checked, found, manual) => self.on_update_checked(checked, found, manual),
             UserEvent::MemoryDetail(frames, other) => self.on_memory_detail(frames, other),
@@ -405,8 +463,13 @@ impl App {
                     self.unload_background();
                 }
             }
-            UserEvent::FiltersReady(blocker, updated) => {
+            UserEvent::Filters(modules::FilterEvent::Failed) => {
                 self.filters_loading = false;
+                self.shared.filters_failed.store(true, Ordering::Relaxed);
+            }
+            UserEvent::Filters(modules::FilterEvent::Ready(blocker, updated)) => {
+                self.filters_loading = false;
+                self.shared.filters_failed.store(false, Ordering::Relaxed);
                 if let Some(time) = updated {
                     self.update_settings(|s| s.filters_updated = time);
                 }
@@ -447,6 +510,10 @@ impl App {
 
     fn on_timer(&mut self) {
         let now = Instant::now();
+        if self.launch_ok_at.is_some_and(|t| now >= t) {
+            self.launch_ok_at = None;
+            Launch::mark_ok(&launch_path());
+        }
         if now >= self.next_mem_poll {
             self.poll_memory();
         }
@@ -462,7 +529,7 @@ impl App {
     }
 
     fn control_flow(&self) -> ControlFlow {
-        let mut next: Option<Instant> = self.tabs.iter().filter_map(|t| t.next_check).chain(self.shield_at).chain(self.suggest_close_at).min();
+        let mut next: Option<Instant> = self.tabs.iter().filter_map(|t| t.next_check).chain(self.shield_at).chain(self.suggest_close_at).chain(self.launch_ok_at).min();
         if self.mem_counter_on() && !self.hidden {
             next = Some(next.map_or(self.next_mem_poll, |n| n.min(self.next_mem_poll)));
         }
@@ -473,27 +540,14 @@ impl App {
     }
 
     fn on_message(&mut self, from: Source, trusted: bool, text: &str) {
-        // Сигналы без данных — от любой страницы. Выполнить их безопасно.
-        if let Some(signal) = text.strip_prefix('!') {
-            match signal {
-                "nav" => {
-                    if let Source::Tab(id) = from {
-                        self.on_page_changed(id);
-                    }
-                }
-                s if s.starts_with("key|") => self.on_key(&s[4..]),
-                "css" => {
-                    if let Source::Tab(id) = from {
-                        self.inject_page_css(id);
-                    }
-                }
-                s if s.starts_with("cls|") && s.len() < 400_000 => {
-                    if let Source::Tab(id) = from {
-                        self.inject_generic_css(id, &s[4..]);
-                    }
-                }
-                _ => {}
+        // Сигналы — от любой страницы (K3): разбор с лимитами, никаких команд браузера.
+        if text.starts_with('!') {
+            if let Source::Tab(id) = from {
+                self.on_signal(id, text);
             }
+            return;
+        }
+        if text.len() > ipc::MAX_TRUSTED {
             return;
         }
 
@@ -512,6 +566,9 @@ impl App {
                 self.show_update_button();
                 self.push_downloads();
                 self.push_shield();
+                if self.shared.safe_mode {
+                    let _ = self.bar.evaluate_script("window.atom && atom.setSafeMode && atom.setSafeMode(true)");
+                }
                 self.next_mem_poll = Instant::now();
             }
             "suggest" => self.on_suggest(arg),
@@ -630,6 +687,7 @@ impl App {
             "update" => {
                 if let Some(updater::Found::Ready { installer, .. }) = &self.update {
                     if updater::install(installer).is_ok() {
+                        Launch::mark_ok(&launch_path());
                         self.save_session();
                         // Закрываемся, установщик заменит файлы и запустит Atom снова.
                         std::process::exit(0);
@@ -640,6 +698,7 @@ impl App {
                 }
             }
             "restart" => {
+                Launch::mark_ok(&launch_path());
                 self.save_session();
                 if let Ok(exe) = std::env::current_exe() {
                     if std::process::Command::new(exe).arg("--restarted").spawn().is_ok() {
@@ -655,6 +714,40 @@ impl App {
             _ => {}
         }
         let _ = from;
+    }
+
+    /// Сигнал страницы. Лимит частоты на вкладку; CSS — раз на документ; клавиша —
+    /// только если движок сам видел это нажатие меньше секунды назад.
+    fn on_signal(&mut self, id: u64, text: &str) {
+        let now = now_ms();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        if !tab.limit.allow(now) {
+            return;
+        }
+        let doc = tab.net.doc_seq.load(Ordering::Relaxed);
+        match ipc::parse_signal(text) {
+            Some(Signal::Nav) => self.on_page_changed(id),
+            Some(Signal::Key(key)) => {
+                let confirmed = !key.reserved() && tab.net.pending_key.lock().map(|mut p| p.confirm(key, now)).unwrap_or(false);
+                if confirmed {
+                    self.on_key(&key.name());
+                }
+            }
+            Some(Signal::Css) => {
+                if tab.css_seq != doc {
+                    tab.css_seq = doc;
+                    self.inject_page_css(id);
+                }
+            }
+            Some(Signal::Cls(names)) => {
+                if tab.cls_seq != doc {
+                    tab.cls_seq = doc;
+                    self.inject_generic_css(id, &names);
+                }
+            }
+            Some(Signal::Dirty(on)) => tab.dirty_seq = on.then_some(doc),
+            None => {}
+        }
     }
 
     fn on_key(&mut self, key: &str) {
@@ -748,7 +841,7 @@ impl App {
                 NewWindowResponse::Deny
             })
             .with_download_started_handler(move |url, path| {
-                let _ = p_dl.send_event(UserEvent::DownloadStarted(url, path.clone()));
+                let _ = p_dl.send_event(UserEvent::DownloadStarted(id, url, path.clone()));
                 true
             })
             .with_download_completed_handler(move |url, path, ok| {
@@ -761,8 +854,24 @@ impl App {
         let (b_shared, b_net, p_block) = (self.shared.clone(), net.clone(), self.proxy.clone());
         if !disabled("blocker") {
             engine::install_blocker(&view, move |uri, kind, source| should_block(id, uri, kind, source, &b_shared, &b_net, &p_block));
-            engine::set_blocking(&view, s.adblock);
+            engine::set_blocking(&view, s.adblock && !self.shared.safe_mode);
         }
+        // Горячие клавиши вкладок — движком (K3): работают и во вложенных рамках,
+        // сайт не может их подделать. Остальные (Ctrl+H…) сначала получает страница.
+        let (p_key, key_net) = (self.proxy.clone(), net.clone());
+        engine::on_accelerator(&view, move |vk, ctrl, shift, alt, repeat| {
+            let Some(key) = ipc::accelerator(vk, ctrl, shift, alt) else { return false };
+            if key.reserved() {
+                if !repeat {
+                    let _ = p_key.send_event(UserEvent::Key(id, key));
+                }
+                return true;
+            }
+            if let Ok(mut p) = key_net.pending_key.lock() {
+                p.set(key, now_ms());
+            }
+            false
+        });
         let p_nav_done = self.proxy.clone();
         if !disabled("navdone") {
             engine::on_navigation_completed(&view, move |ok, cancelled| {
@@ -787,7 +896,7 @@ impl App {
         if let Some((view, slot)) = built {
             tab.frame_id = engine::main_frame_id(&view);
             tab.stage = Stage::Hidden;
-            tab.next_check = Some(Instant::now() + sleep::FREEZE_AFTER);
+            tab.next_check = Some(Instant::now()); // расписание сна посчитает tick_tabs
             tab.view = Some(view);
             tab.script = slot;
         }
@@ -815,7 +924,7 @@ impl App {
                     let _ = v.set_visible(false);
                     prev.stage = Stage::Hidden;
                     prev.hidden_at = now;
-                    prev.next_check = Some(now + sleep::FREEZE_AFTER);
+                    prev.next_check = Some(now);
                 }
             }
             self.active = id;
@@ -897,9 +1006,23 @@ impl App {
     }
 
     /// Лестница сна: заморозить или выгрузить фоновые вкладки, когда пришло время.
+    /// Почему фоновую вкладку нельзя усыплять сейчас.
+    fn held(t: &Tab, s: &Settings, downloading: &[u64], now: Instant) -> bool {
+        let audio_recent = t.audio || sleep::audio_recent(t.last_audio.map(|a| now - a));
+        let dirty = t.dirty_seq.is_some_and(|d| d == t.net.doc_seq.load(Ordering::Relaxed));
+        (s.keep_audio_awake && audio_recent) || s.keeps_awake(&t.url) || dirty || downloading.contains(&t.id)
+    }
+
+    /// Вкладки, у которых сейчас идёт загрузка.
+    fn downloading_tabs(&self) -> Vec<u64> {
+        self.shared.downloads.lock().map(|d| d.iter().filter(|i| i.state == "progress").map(|i| i.tab).collect()).unwrap_or_default()
+    }
+
     fn tick_tabs(&mut self) {
         let now = Instant::now();
         let s = self.shared.settings();
+        let freeze_after = sleep::freeze_after(s.freeze_seconds);
+        let downloading = self.downloading_tabs();
         let mut changed = false;
         let mut any_due = false;
         for t in &mut self.tabs {
@@ -914,22 +1037,26 @@ impl App {
             let audio = t.view.as_ref().is_some_and(engine::playing_audio);
             changed |= audio != t.audio;
             t.audio = audio;
-            // Звук (если так настроено) и сайты из списка «не усыплять» держат вкладку живой.
-            let hold = (audio && s.keep_audio_awake) || s.keeps_awake(&t.url);
+            if audio {
+                t.last_audio = Some(now);
+            }
+            // Вкладку держат: звук в последние 3 минуты (паузы между треками), «Никогда не
+            // усыплять», несохранённый ввод, идущая загрузка (C3, C4).
+            let hold = Self::held(t, &s, &downloading, now);
             if hold && t.stage == Stage::Frozen {
-                // Сайт добавили в «не усыплять» уже после заморозки — будим.
+                // Появилась причина держать вкладку после заморозки — будим.
                 if let Some(v) = &t.view {
                     engine::freeze(v, false);
                 }
                 t.stage = Stage::Hidden;
             }
-            let mut step = sleep::next_step(t.stage, now - t.hidden_at, hold, true, s.sleep_minutes);
+            let mut step = sleep::next_step(t.stage, now - t.hidden_at, hold, freeze_after, s.sleep_minutes);
             if step == Step::Freeze {
                 if let Some(v) = &t.view {
                     engine::freeze(v, true);
                 }
                 t.stage = Stage::Frozen;
-                step = sleep::next_step(t.stage, now - t.hidden_at, hold, true, s.sleep_minutes);
+                step = sleep::next_step(t.stage, now - t.hidden_at, hold, freeze_after, s.sleep_minutes);
             }
             match step {
                 Step::Unload => {
@@ -940,7 +1067,7 @@ impl App {
                     changed = true;
                 }
                 Step::Wait(d) => t.next_check = d.map(|d| now + d),
-                Step::Freeze => t.next_check = Some(now + sleep::FREEZE_AFTER),
+                Step::Freeze => t.next_check = Some(now + sleep::HOLD_RECHECK),
             }
         }
         if changed {
@@ -1145,6 +1272,9 @@ impl App {
     }
 
     fn save_session(&self) {
+        if self.shared.safe_mode {
+            return; // сеанс до сбоя остаётся нетронутым для следующего обычного запуска
+        }
         let tabs = self
             .tabs
             .iter()
@@ -1170,22 +1300,44 @@ impl App {
             let _ = self.bar.evaluate_script("window.atom && atom.setMemory(null)");
             return;
         }
-        if let Some(usage) = memory::sample(&self.bar) {
+        let usage = memory::sample(&self.bar);
+        if let Some(usage) = usage {
             let _ = self.bar.evaluate_script(&format!("window.atom && atom.setMemory({})", memory::mb(usage.total())));
         }
         // Звук на вкладках — для значка в полосе вкладок.
         let mut changed = false;
+        let now = Instant::now();
         for t in &mut self.tabs {
             let audio = t.view.as_ref().is_some_and(engine::playing_audio);
             changed |= audio != t.audio;
             t.audio = audio;
+            if audio {
+                t.last_audio = Some(now);
+            }
         }
         if changed {
             self.push_tabs();
             self.apply_efficiency(); // звук начался или кончился
         }
-        if memory_open && !self.mem_detail_pending {
+        // Память по каждой вкладке — эксперимент (K2): вызов движка, который ронял Atom.
+        // Без него окно памяти показывает итог по частям, вкладки — без мегабайт.
+        let per_tab = self.shared.settings().mem_per_tab && !self.shared.safe_mode;
+        if memory_open && !per_tab {
+            if let (Some(u), Some((PopupKind::Memory, popup))) = (usage, &self.popup) {
+                let tabs: Vec<_> = self
+                    .tabs
+                    .iter()
+                    .map(|t| serde_json::json!({ "id": t.id, "title": Self::tab_title(t), "letter": Self::tab_letter(t), "mb": null, "asleep": t.stage == Stage::Asleep, "active": t.id == self.active }))
+                    .collect();
+                let data = serde_json::json!({ "total": memory::mb(u.total()), "app": memory::mb(u.app), "engine": memory::mb(u.engine), "pages": memory::mb(u.pages), "tabs": tabs });
+                let _ = popup.evaluate_script(&format!("window.atomMemory && atomMemory({})", pages::script_json(&data)));
+                let (w, _) = logical_size(&self.window);
+                let _ = popup.set_bounds(popup_bounds(w, PopupKind::Memory, self.tabs.len() + 3));
+            }
+        }
+        if memory_open && per_tab && !self.mem_detail_pending {
             self.mem_detail_pending = true;
+            let _ = std::fs::write(mem_probe_path(), b"1");
             let proxy = self.proxy.clone();
             engine::frame_memory(&self.bar, move |frames, other| {
                 let _ = proxy.send_event(UserEvent::MemoryDetail(frames, other));
@@ -1196,6 +1348,7 @@ impl App {
     /// Окно памяти: строка на каждую вкладку с памятью её процессов.
     fn on_memory_detail(&mut self, frames: Vec<(u32, u64)>, other: u64) {
         self.mem_detail_pending = false;
+        let _ = std::fs::remove_file(mem_probe_path());
         let mut assigned = 0u64;
         let mut bar_mem = 0u64;
         for t in &mut self.tabs {
@@ -1360,7 +1513,7 @@ impl App {
     /// Если играет звук — только самому atom.exe: звук и видео идут через движок.
     /// (Список процессов берём синхронно — тот же вызов, что у счётчика памяти.)
     fn apply_efficiency(&self) {
-        if disabled("eff") {
+        if disabled("eff") || self.shared.safe_mode {
             return;
         }
         let s = self.shared.settings();
@@ -1393,9 +1546,11 @@ impl App {
     /// Выгрузить все фоновые вкладки (кроме играющих звук, если так настроено).
     fn unload_background(&mut self) {
         let s = self.shared.settings();
+        let downloading = self.downloading_tabs();
+        let now = Instant::now();
         let mut changed = false;
         for t in &mut self.tabs {
-            if t.id == self.active || t.view.is_none() || (s.keep_audio_awake && t.audio) || s.keeps_awake(&t.url) {
+            if t.id == self.active || t.view.is_none() || Self::held(t, &s, &downloading, now) {
                 continue;
             }
             t.view = None;
@@ -1411,7 +1566,7 @@ impl App {
 
     // ───────────────────────── загрузки ─────────────────────────
 
-    fn on_download_started(&mut self, url: String, path: PathBuf) {
+    fn on_download_started(&mut self, tab: u64, url: String, path: PathBuf) {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1423,6 +1578,7 @@ impl App {
             name,
             state: "progress",
             time: store::now(),
+            tab,
         };
         self.next_download_id += 1;
         if let Ok(mut d) = self.shared.downloads.lock() {
@@ -1530,6 +1686,8 @@ impl App {
             "efficiency" => s.efficiency = on,
             "sleep_on_low_memory" => s.sleep_on_low_memory = on,
             "shared_processes" => s.shared_processes = on,
+            "freeze_seconds" => s.freeze_seconds = value.parse().ok().filter(|v| sleep::FREEZE_CHOICES.contains(v)).unwrap_or(s.freeze_seconds),
+            "mem_per_tab" => s.mem_per_tab = on,
             _ => known = false,
         });
         if !known {
@@ -1586,7 +1744,7 @@ impl App {
                     self.check_memory_pressure();
                 }
             }
-            "sleep_minutes" | "keep_audio_awake" => {
+            "sleep_minutes" | "keep_audio_awake" | "freeze_seconds" => {
                 // Пересчитать расписание сна фоновых вкладок по новым правилам.
                 let now = Instant::now();
                 for t in &mut self.tabs {
@@ -1606,6 +1764,9 @@ impl App {
     // ───────────────────────── модули ─────────────────────────
 
     fn build_module_js(&self) -> String {
+        if self.shared.safe_mode {
+            return String::new();
+        }
         let s = self.shared.settings();
         let user = if s.user_scripts { modules::load_user_scripts() } else { String::new() };
         modules::page_script(&s, s.ui_language(), &user)
@@ -1623,6 +1784,9 @@ impl App {
     }
 
     fn ensure_filters(&mut self) {
+        if self.shared.safe_mode {
+            return;
+        }
         let loaded = self.shared.blocker.read().map(|b| b.is_some()).unwrap_or(false);
         if self.filters_loading || loaded {
             return;
@@ -1630,8 +1794,8 @@ impl App {
         self.filters_loading = true;
         let proxy = self.proxy.clone();
         let updated = self.shared.settings().filters_updated;
-        modules::spawn_filters(updated, move |blocker, time| {
-            let _ = proxy.send_event(UserEvent::FiltersReady(blocker, time));
+        modules::spawn_filters(updated, move |event| {
+            let _ = proxy.send_event(UserEvent::Filters(event));
         });
     }
 
@@ -1775,33 +1939,44 @@ impl App {
 /// HTTP → HTTPS и ссылки без слежки: отменяем переход и открываем исправленный адрес.
 fn navigation_allowed(id: u64, url: &str, shared: &Shared, net: &TabNet, proxy: &EventLoopProxy<UserEvent>) -> bool {
     if url.starts_with(pages::ORIGIN) || !url.starts_with("http") {
+        net.doc_seq.fetch_add(1, Ordering::Relaxed);
         return true;
     }
     let (https, clean) = shared.settings.read().map(|s| (s.https_upgrade, s.clean_links)).unwrap_or((false, false));
-    if https {
-        if let Some(secure) = privacy::https_upgrade(url) {
-            let http_ok = shared.http_ok.lock().map(|s| s.contains(&filters::host(url))).unwrap_or(true);
-            if !http_ok {
-                if let Ok(mut u) = net.upgraded.lock() {
-                    *u = Some(url.to_string());
-                }
-                let _ = proxy.send_event(UserEvent::Redirect(id, secure));
-                return false;
+    let http_ok = shared.http_ok.lock().map(|s| s.contains(&filters::host(url))).unwrap_or(true);
+    let upgraded = net.upgraded.lock().ok().and_then(|u| u.clone());
+    let (nav, mark_http) = navigation::decide(url, https, clean, http_ok, upgraded.as_deref());
+    if mark_http {
+        // Сервер сам вернул сайт на HTTP: больше не повышаем, иначе вечный цикл (C2).
+        if let Ok(mut set) = shared.http_ok.lock() {
+            set.insert(filters::host(url));
+        }
+        if let Ok(mut u) = net.upgraded.lock() {
+            *u = None;
+        }
+    }
+    match nav {
+        Nav::Upgrade(secure) => {
+            if let Ok(mut u) = net.upgraded.lock() {
+                *u = Some(url.to_string());
             }
+            let _ = proxy.send_event(UserEvent::Redirect(id, secure));
+            false
         }
-    }
-    if clean {
-        if let Some(cleaned) = privacy::clean_url(url) {
+        Nav::Clean(cleaned) => {
             let _ = proxy.send_event(UserEvent::Redirect(id, cleaned));
-            return false;
+            false
+        }
+        Nav::Allow => {
+            if let Ok(mut m) = net.main_url.lock() {
+                *m = url.to_string();
+            }
+            net.doc_seq.fetch_add(1, Ordering::Relaxed);
+            net.blocked.store(0, Ordering::Relaxed);
+            let _ = proxy.send_event(UserEvent::Blocked(id));
+            true
         }
     }
-    if let Ok(mut m) = net.main_url.lock() {
-        *m = url.to_string();
-    }
-    net.blocked.store(0, Ordering::Relaxed);
-    let _ = proxy.send_event(UserEvent::Blocked(id));
-    true
 }
 
 /// Решение о запросе страницы: блокировать ли рекламу или трекер.

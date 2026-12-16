@@ -41,12 +41,12 @@
   const TOKEN = '__ATOM_TOKEN__';
   const send = (cmd, arg = '') => window.ipc.postMessage(TOKEN + '|' + cmd + '|' + arg);
   const DICT = {
-    ru: { title: 'Память', mb: 'МБ', app: 'Atom и панель', engine: 'Движок WebView2', sleep: 'Усыпить', asleep: 'спит', newTab: 'Новая вкладка',
-      note: 'Те же цифры, что в Диспетчере задач. Неактивные вкладки засыпают сами, адрес и прокрутка сохраняются.' },
-    uk: { title: 'Пам’ять', mb: 'МБ', app: 'Atom і панель', engine: 'Рушій WebView2', sleep: 'Приспати', asleep: 'спить', newTab: 'Нова вкладка',
-      note: 'Ті самі цифри, що в Диспетчері завдань. Неактивні вкладки засинають самі, адреса й прокрутка зберігаються.' },
-    en: { title: 'Memory', mb: 'MB', app: 'Atom and toolbar', engine: 'WebView2 engine', sleep: 'Sleep', asleep: 'asleep', newTab: 'New tab',
-      note: 'Same numbers as Task Manager. Inactive tabs fall asleep on their own; address and scroll position are kept.' }
+    ru: { title: 'Память', mb: 'МБ', app: 'Atom и панель', engine: 'Движок WebView2', sleep: 'Усыпить', asleep: 'спит', newTab: 'Новая вкладка', pages: 'Страницы вкладок', live: 'работает',
+      note: 'Те же цифры, что в Диспетчере задач. Неактивные вкладки засыпают сами, адрес сохраняется.' },
+    uk: { title: 'Пам’ять', mb: 'МБ', app: 'Atom і панель', engine: 'Рушій WebView2', sleep: 'Приспати', asleep: 'спить', newTab: 'Нова вкладка', pages: 'Сторінки вкладок', live: 'працює',
+      note: 'Ті самі цифри, що в Диспетчері завдань. Неактивні вкладки засинають самі, адреса зберігається.' },
+    en: { title: 'Memory', mb: 'MB', app: 'Atom and toolbar', engine: 'WebView2 engine', sleep: 'Sleep', asleep: 'asleep', newTab: 'New tab', pages: 'Tab pages', live: 'running',
+      note: 'Same numbers as Task Manager. Inactive tabs fall asleep on their own; the address is kept.' }
   };
   const L = DICT[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || DICT.en;
   document.getElementById('title').textContent = L.title;
@@ -61,7 +61,8 @@
     const v = document.createElement('span'); v.className = 'val'; v.textContent = value; r.appendChild(v);
     return r;
   };
-  // Вызывается из Rust: {total, app, engine, tabs:[{id,title,letter,mb,asleep,active}]} в мегабайтах.
+  // Вызывается из Rust: {total, app, engine, pages?, tabs:[{id,title,letter,mb,asleep,active}]} в мегабайтах.
+  // mb = null — память по вкладкам выключена (эксперимент в настройках): показываем только состояние.
   window.atomMemory = (d) => {
     document.getElementById('total').textContent = fmt(d.total);
     const rows = document.getElementById('rows');
@@ -74,8 +75,9 @@
         btn = document.createElement('button'); btn.textContent = L.sleep;
         btn.addEventListener('click', () => send('tab_sleep', t.id));
       }
-      rows.appendChild(row(t.asleep ? 'sleep' : '', t.letter || '+', t.title || L.newTab, t.asleep ? L.asleep + ' · 0 ' + L.mb : fmt(t.mb), btn));
+      rows.appendChild(row(t.asleep ? 'sleep' : '', t.letter || '+', t.title || L.newTab, t.asleep ? L.asleep + ' · 0 ' + L.mb : (t.mb == null ? L.live : fmt(t.mb)), btn));
     }
+    if (d.pages != null) rows.appendChild(row('sys', 'P', L.pages, fmt(d.pages)));
     rows.appendChild(row('sys', 'E', L.engine, fmt(d.engine)));
     rows.scrollTop = scroll;
   };
