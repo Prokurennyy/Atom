@@ -1,0 +1,43 @@
+//! Проверочные режимы для автотестов на сервере (CI).
+//!
+//! Включаются только вместе: `ATOM_TEST=…` и отдельная папка данных `ATOM_DATA_DIR`.
+//! В обычном Atom (папка `%LOCALAPPDATA%\Atom`) ни один режим не работает.
+//!
+//! - `extinfo-storm` — частые запросы списка процессов движка (`GetProcessExtendedInfos`)
+//!   сразу после запуска, как в сбое alpha.10; `noframes` — те же запросы без обхода кадров.
+//! - `memory-stress` — окно памяти открывается и закрывается 50 раз, пока открываются 10 вкладок.
+//! - `crash-at-start` — аварийное завершение через секунду после запуска (проверка безопасного режима).
+//! - `ipc-spam` — ничего не включает в Atom: страница со спамом IPC открывается адресом.
+
+use std::sync::OnceLock;
+
+#[derive(Default, Debug)]
+pub struct Hooks {
+    pub active: bool,
+    pub extinfo_storm: bool,
+    pub storm_noframes: bool,
+    pub memory_stress: bool,
+    pub crash_at_start: bool,
+    /// Адреса для новых вкладок в `memory-stress` (`ATOM_TEST_URL`, иначе about:blank).
+    pub url: String,
+}
+
+pub fn get() -> &'static Hooks {
+    static HOOKS: OnceLock<Hooks> = OnceLock::new();
+    HOOKS.get_or_init(|| {
+        let test = std::env::var("ATOM_TEST").unwrap_or_default();
+        let profile = std::env::var_os("ATOM_DATA_DIR").is_some_and(|d| !d.is_empty());
+        if test.is_empty() || !profile {
+            return Hooks::default();
+        }
+        let has = |name: &str| test.split(',').any(|p| p.trim() == name);
+        Hooks {
+            active: true,
+            extinfo_storm: has("extinfo-storm"),
+            storm_noframes: has("noframes"),
+            memory_stress: has("memory-stress"),
+            crash_at_start: has("crash-at-start"),
+            url: std::env::var("ATOM_TEST_URL").unwrap_or_else(|_| "about:blank".into()),
+        }
+    })
+}

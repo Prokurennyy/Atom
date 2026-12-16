@@ -1,0 +1,51 @@
+name: diag
+
+# Разбор сбоев: сборка с отладочной информацией, проверочные режимы, дампы и стек падения.
+on:
+  workflow_dispatch:
+    inputs:
+      modes:
+        description: "Режимы smoke.ps1 через пробел"
+        required: false
+        default: "storm storm-noframes memory"
+
+jobs:
+  diag:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: "false"
+      CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: diag
+      - name: Сборка с отладочной информацией
+        run: cargo build --release -p atom
+      - name: Проверочные режимы
+        shell: pwsh
+        run: |
+          $fail = 0
+          foreach ($m in "${{ inputs.modes }}".Split(' ', [StringSplitOptions]::RemoveEmptyEntries)) {
+            pwsh .github/smoke.ps1 -Exe target\release\atom.exe -Mode $m -Out "smoke-$m"
+            if ($LASTEXITCODE -ne 0) { $fail = 1 }
+          }
+          "fail=$fail" | Out-File -Append $env:GITHUB_ENV
+      - name: Стек падения из дампов
+        if: always()
+        shell: pwsh
+        run: |
+          $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $cdb) { "cdb не найден"; exit 0 }
+          $sym = "srv*$env:RUNNER_TEMP\sym*https://msdl.microsoft.com/download/symbols;$((Resolve-Path target\release).Path)"
+          Get-ChildItem -Recurse -Filter *.dmp smoke-* | Select-Object -First 3 | ForEach-Object {
+            "===== $($_.FullName)"
+            & $cdb.FullName -z $_.FullName -y $sym -c ".ecxr; kn 40; lm m Embedded*; q" 2>&1 | Select-String -NotMatch '^\*\*\*|Symbol search|Deferred' | Select-Object -Last 70
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diag-report
+          path: smoke-*

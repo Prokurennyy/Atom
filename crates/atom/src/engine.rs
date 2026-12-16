@@ -239,6 +239,11 @@ mod imp {
     /// Процессы движка: номер, тип и главные кадры, которые обслуживает процесс страниц.
     /// Асинхронно: движок отвечает через мгновение.
     pub fn processes(view: &WebView, on_done: impl FnOnce(Vec<Proc>) + 'static) {
+        processes_opts(view, true, on_done)
+    }
+
+    /// То же, `walk_frames: false` — без обхода кадров (для поиска причины сбоя).
+    pub fn processes_opts(view: &WebView, walk_frames: bool, on_done: impl FnOnce(Vec<Proc>) + 'static) {
         let env = unsafe {
             view.webview()
                 .cast::<ICoreWebView2_2>()
@@ -267,7 +272,7 @@ mod imp {
                             _ => ProcKind::Other,
                         };
                         let mut roots: Vec<u32> = Vec::new();
-                        if kind == ProcKind::Renderer {
+                        if kind == ProcKind::Renderer && walk_frames {
                             if let Ok(it) = ext.AssociatedFrameInfos().and_then(|f| f.GetIterator()) {
                                 let mut has = BOOL::default();
                                 while it.HasCurrent(&mut has).is_ok() && has.as_bool() {
@@ -328,6 +333,7 @@ mod imp {
     use super::{Clear, Proc, ScriptSlot};
     use wry::WebView;
     pub fn processes(_: &WebView, _: impl FnOnce(Vec<Proc>) + 'static) {}
+    pub fn processes_opts(_: &WebView, _: bool, _: impl FnOnce(Vec<Proc>) + 'static) {}
     pub fn set_document_script(_: &WebView, _: &str, _: &ScriptSlot) {}
     pub fn install_blocker(_: &WebView, _: impl Fn(&str, &'static str, &str) -> bool + 'static) {}
     pub fn set_blocking(_: &WebView, _: bool) {}

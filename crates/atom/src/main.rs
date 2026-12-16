@@ -18,6 +18,7 @@ mod memory;
 mod modules;
 mod pages;
 mod power;
+mod testhooks;
 mod updater;
 
 use atom_core::{
@@ -94,6 +95,8 @@ enum UserEvent {
     FiltersReady(Arc<Blocker>, Option<u64>),
     /// Windows сообщила, что памяти мало.
     LowMemory,
+    /// Шаг проверочного режима (только в CI, см. `testhooks.rs`), раз в 100 мс.
+    TestTick(u32),
 }
 
 /// Что знают о вкладке обработчики движка (они живут вне главного цикла).
@@ -335,6 +338,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         app.check_updates(false);
     }
 
+    if testhooks::get().active {
+        let proxy = app.proxy.clone();
+        std::thread::spawn(move || {
+            for n in 0..3000u32 {
+                std::thread::sleep(Duration::from_millis(100));
+                if proxy.send_event(UserEvent::TestTick(n)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
     event_loop.run(move |event, _, control_flow| {
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
@@ -384,6 +399,7 @@ impl App {
                 }
             }
             UserEvent::NavDone(id, ok, cancelled) => self.on_nav_done(id, ok, cancelled),
+            UserEvent::TestTick(n) => self.on_test_tick(n),
             UserEvent::LowMemory => {
                 if self.shared.settings().sleep_on_low_memory {
                     self.unload_background();
@@ -400,6 +416,31 @@ impl App {
                         *b = Some(blocker);
                     }
                 }
+            }
+        }
+    }
+
+    /// Проверочные режимы CI (`testhooks.rs`). В обычном Atom не вызывается.
+    fn on_test_tick(&mut self, n: u32) {
+        let hooks = testhooks::get();
+        if hooks.crash_at_start && n == 10 {
+            std::process::abort();
+        }
+        if hooks.extinfo_storm && n < 300 {
+            engine::processes_opts(&self.bar, !hooks.storm_noframes, |_| {});
+            for t in &self.tabs {
+                if let Some(v) = &t.view {
+                    engine::processes_opts(v, !hooks.storm_noframes, |_| {});
+                }
+            }
+        }
+        if hooks.memory_stress && n < 1300 {
+            if n % 20 == 0 && n / 20 < 100 {
+                self.toggle_popup(PopupKind::Memory); // 50 открытий и 50 закрытий
+            }
+            if n % 100 == 50 && self.tabs.len() < 13 {
+                let url = hooks.url.clone();
+                self.new_tab(&url, false, false);
             }
         }
     }

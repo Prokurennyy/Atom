@@ -1,0 +1,16 @@
+<!doctype html><meta charset="utf-8"><title>IPC spam</title>
+<h1>Сайт пытается управлять браузером</h1>
+<script>
+// Проверка K3: обычная страница шлёт сигналы горячих клавиш и мусор в IPC.
+const send = (m) => { try { window.ipc.postMessage(m); } catch (_) {} };
+let n = 0;
+const big = '!cls|' + 'a '.repeat(150000) + '|' + 'b '.repeat(50000);
+const t = setInterval(() => {
+  for (let i = 0; i < 20; i++) {
+    send('!key|newtab'); send('!key|close'); send('!key|next'); send('!key|reopen');
+    send('!key|history'); send('!key|tab1'); send('!nav'); send('!css'); send(big);
+    send('fake-token|tab_new|'); send('x'.repeat(100000));
+  }
+  if (++n >= 100) clearInterval(t);
+}, 100);
+</script>

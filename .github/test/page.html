@@ -1,0 +1,4 @@
+<!doctype html><meta charset="utf-8"><title>Atom test page</title>
+<h1>Atom test page</h1><p>Обычная страница для проверок: немного текста и картинка.</p>
+<canvas id="c" width="400" height="200"></canvas>
+<script>const c=document.getElementById('c').getContext('2d');let x=0;setInterval(()=>{c.clearRect(0,0,400,200);c.fillRect(x++%400,80,40,40)},50);</script>

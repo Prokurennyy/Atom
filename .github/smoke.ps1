@@ -1,0 +1,130 @@
+# Проверка собранного Atom на сервере Windows. Падение любого шага — ненулевой код выхода.
+#   pwsh .github/smoke.ps1 -Exe target\release\atom.exe -Mode basic|memory|ipc|storm|storm-noframes|safemode
+param(
+  [Parameter(Mandatory)] [string] $Exe,
+  [Parameter(Mandatory)] [string] $Mode,
+  [string] $Out = "smoke-report"
+)
+$ErrorActionPreference = 'Stop'
+New-Item -ItemType Directory -Force $Out | Out-Null
+$Exe = (Resolve-Path $Exe).Path
+$dumps = Join-Path (Resolve-Path $Out).Path 'dumps'
+New-Item -ItemType Directory -Force $dumps | Out-Null
+
+# Дампы падений atom.exe и движка — в отчёт (Windows Error Reporting → LocalDumps).
+foreach ($name in 'atom.exe', 'msedgewebview2.exe') {
+  $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$name"
+  New-Item -Force $key | Out-Null
+  Set-ItemProperty $key DumpFolder $dumps
+  Set-ItemProperty $key DumpType 2 -Type DWord
+  Set-ItemProperty $key DumpCount 5 -Type DWord
+}
+
+# Локальный сайт для проверок (http://127.0.0.1:8123/…).
+$web = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', '.github/test' -PassThru -WindowStyle Hidden
+Start-Sleep 2
+$page = 'http://127.0.0.1:8123/page.html'
+
+function New-Profile($name) {
+  $dir = Join-Path $env:RUNNER_TEMP "atom-$name-$(Get-Random)"
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  '{"search_engine":"google","startup":"new","auto_update":false}' | Out-File -Encoding utf8NoBOM (Join-Path $dir 'settings.json')
+  $dir
+}
+
+function Start-Atom($profile, $test, [string[]] $urls) {
+  $env:ATOM_DATA_DIR = $profile
+  $env:ATOM_TEST = $test
+  $env:ATOM_TEST_URL = $page
+  Start-Process -FilePath $Exe -ArgumentList $urls -PassThru
+}
+
+function Tabs($profile) {
+  $s = Join-Path $profile 'session.json'
+  if (Test-Path $s) { ((Get-Content $s -Raw | ConvertFrom-Json).tabs).Count } else { -1 }
+}
+
+function Fault($since) {
+  Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since } -ErrorAction SilentlyContinue |
+    Where-Object { $_.ProviderName -eq 'Application Error' } | Select-Object -First 1 |
+    ForEach-Object { ($_.Message -split "`n" | Select-String 'Faulting application name|Faulting module name|Exception code|Fault offset') -join ' | ' }
+}
+
+# Держит Atom запущенным $seconds секунд; падение — ошибка с причиной.
+function Watch($p, $seconds, $label) {
+  $since = Get-Date
+  for ($i = 0; $i -lt $seconds; $i++) {
+    Start-Sleep 1
+    if ($p.HasExited) {
+      $why = Fault $since.AddSeconds(-5)
+      throw "[$label] Atom закрылся через $i с, код 0x$('{0:X8}' -f $p.ExitCode). $why"
+    }
+  }
+  "[$label] Atom работал $seconds с без сбоев"
+}
+
+$result = 0
+try {
+  switch ($Mode) {
+    'basic' {
+      $prof = New-Profile 'basic'
+      $p = Start-Atom $prof '' @($page, 'https://example.com/', 'https://en.wikipedia.org/wiki/Rust')
+      Watch $p 60 'basic'
+      $n = Tabs $prof
+      if ($n -ne 3) { throw "[basic] ожидалось 3 вкладки в session.json, найдено $n" }
+      "[basic] вкладок: $n"
+      Stop-Process -Id $p.Id
+    }
+    'memory' {
+      $prof = New-Profile 'memory'
+      $p = Start-Atom $prof 'memory-stress' @($page)
+      Watch $p 130 'memory'
+      "[memory] вкладок: $(Tabs $prof)"
+      Stop-Process -Id $p.Id
+    }
+    'storm' {
+      $prof = New-Profile 'storm'
+      $p = Start-Atom $prof 'extinfo-storm' @($page, $page, $page)
+      Watch $p 40 'storm'
+      Stop-Process -Id $p.Id
+    }
+    'storm-noframes' {
+      $prof = New-Profile 'stormnf'
+      $p = Start-Atom $prof 'extinfo-storm,noframes' @($page, $page, $page)
+      Watch $p 40 'storm-noframes'
+      Stop-Process -Id $p.Id
+    }
+    'ipc' {
+      $prof = New-Profile 'ipc'
+      $p = Start-Atom $prof '' @('http://127.0.0.1:8123/ipc-spam.html')
+      Watch $p 20 'ipc'
+      $n = Tabs $prof
+      if ($n -ne 1) { throw "[ipc] страница изменила число вкладок: $n вместо 1" }
+      "[ipc] сайт не смог открыть или закрыть вкладки"
+      Stop-Process -Id $p.Id
+    }
+    'safemode' {
+      $prof = New-Profile 'safe'
+      for ($i = 1; $i -le 3; $i++) {
+        $p = Start-Atom $prof 'crash-at-start' @($page)
+        $p.WaitForExit(20000) | Out-Null
+        "[safemode] запуск $i завершён, код 0x$('{0:X8}' -f $p.ExitCode)"
+      }
+      $p = Start-Atom $prof '' @($page)
+      Watch $p 25 'safemode'
+      $launch = Get-Content (Join-Path $prof 'launch.json') -Raw | ConvertFrom-Json
+      if (-not $launch.safe_mode) { throw "[safemode] после трёх падений безопасный режим не включился: $(ConvertTo-Json $launch -Compress)" }
+      "[safemode] безопасный режим включился"
+      Stop-Process -Id $p.Id
+    }
+    default { throw "Неизвестный режим $Mode" }
+  }
+} catch {
+  "ОШИБКА: $_"
+  $result = 1
+} finally {
+  Stop-Process -Id $web.Id -ErrorAction SilentlyContinue
+  Get-Process atom -ErrorAction SilentlyContinue | Stop-Process -ErrorAction SilentlyContinue
+  $env:ATOM_TEST = ''
+}
+exit $result
