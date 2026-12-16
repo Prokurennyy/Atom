@@ -53,6 +53,11 @@ use wry::{
     NewWindowResponse, PageLoadEvent, Rect, Theme, WebContext, WebView, WebViewBuilder,
 };
 
+/// Отладка: `ATOM_DISABLE=blocker,script,navdone,eff` выключает части, чтобы найти виновника сбоя.
+fn disabled(part: &str) -> bool {
+    std::env::var("ATOM_DISABLE").map(|v| v.split(',').any(|p| p.trim() == part)).unwrap_or(false)
+}
+
 /// Высота панели: полоса вкладок (44) + адресная строка (52).
 const BAR_HEIGHT: f64 = 96.0;
 const MEM_POLL: Duration = Duration::from_secs(5);
@@ -692,14 +697,20 @@ impl App {
 
         // Блокировка рекламы: решатель подключён всегда, перехват — только при включённом модуле.
         let (b_shared, b_net, p_block) = (self.shared.clone(), net.clone(), self.proxy.clone());
-        engine::install_blocker(&view, move |uri, kind, source| should_block(id, uri, kind, source, &b_shared, &b_net, &p_block));
-        engine::set_blocking(&view, s.adblock);
+        if !disabled("blocker") {
+            engine::install_blocker(&view, move |uri, kind, source| should_block(id, uri, kind, source, &b_shared, &b_net, &p_block));
+            engine::set_blocking(&view, s.adblock);
+        }
         let p_nav_done = self.proxy.clone();
-        engine::on_navigation_completed(&view, move |ok, cancelled| {
-            let _ = p_nav_done.send_event(UserEvent::NavDone(id, ok, cancelled));
-        });
+        if !disabled("navdone") {
+            engine::on_navigation_completed(&view, move |ok, cancelled| {
+                let _ = p_nav_done.send_event(UserEvent::NavDone(id, ok, cancelled));
+            });
+        }
         let slot = engine::ScriptSlot::default();
-        engine::set_document_script(&view, &self.module_js, &slot);
+        if !disabled("script") {
+            engine::set_document_script(&view, &self.module_js, &slot);
+        }
         let _ = view.load_url(url);
         Some((view, slot))
     }
@@ -1267,6 +1278,9 @@ impl App {
 
     /// Запросить процессы движка и решить, кому включить режим эффективности.
     fn apply_efficiency(&self) {
+        if disabled("eff") {
+            return;
+        }
         let proxy = self.proxy.clone();
         engine::processes(&self.bar, move |procs| {
             let _ = proxy.send_event(UserEvent::Processes(procs));

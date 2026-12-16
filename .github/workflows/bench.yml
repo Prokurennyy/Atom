@@ -24,18 +24,20 @@ jobs:
       - name: Проверка запуска Atom
         shell: pwsh
         run: |
-          $data = Join-Path $env:RUNNER_TEMP 'atom-smoke'
-          New-Item -ItemType Directory -Force $data | Out-Null
-          '{"search_engine":"google","startup":"new","auto_update":false}' | Out-File -Encoding utf8NoBOM (Join-Path $data 'settings.json')
-          $env:ATOM_DATA_DIR = $data
-          $p = Start-Process -FilePath .\target\release\atom.exe -ArgumentList 'https://en.wikipedia.org/wiki/Rust' -PassThru
-          Start-Sleep -Seconds 20
-          if ($p.HasExited) { "Atom ЗАКРЫЛСЯ, код выхода: 0x{0:X8}" -f $p.ExitCode } else { "Atom работает (20 с)"; $p.Kill() }
-          Get-ChildItem $data -Recurse -Depth 1 | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 200
-          if (Test-Path (Join-Path $data 'crash.log')) { Get-Content (Join-Path $data 'crash.log') }
-          Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-2)} -ErrorAction SilentlyContinue |
-            Where-Object { $_.ProviderName -in 'Application Error','Windows Error Reporting','.NET Runtime' } |
-            Select-Object -First 4 | ForEach-Object { $_.Message }
+          foreach ($off in @('', 'eff', 'blocker', 'script', 'navdone', 'eff,blocker,script,navdone')) {
+            $data = Join-Path $env:RUNNER_TEMP ('atom-smoke-' + ($off -replace ',', '_'))
+            New-Item -ItemType Directory -Force $data | Out-Null
+            '{"search_engine":"google","startup":"new","auto_update":false}' | Out-File -Encoding utf8NoBOM (Join-Path $data 'settings.json')
+            $env:ATOM_DATA_DIR = $data
+            $env:ATOM_DISABLE = $off
+            $p = Start-Process -FilePath .\target\release\atom.exe -ArgumentList 'https://en.wikipedia.org/wiki/Rust' -PassThru
+            Start-Sleep -Seconds 20
+            if ($p.HasExited) { "[$off] Atom ЗАКРЫЛСЯ: 0x{0:X8}" -f $p.ExitCode } else { "[$off] Atom работает (20 с)"; $p.Kill() }
+            Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddSeconds(-25)} -ErrorAction SilentlyContinue |
+              Where-Object { $_.ProviderName -eq 'Application Error' } | Select-Object -First 1 |
+              ForEach-Object { ($_.Message -split "`n" | Select-String 'Faulting module name|Fault offset') -join ' ' }
+          }
+          $env:ATOM_DISABLE = ''
       - name: Замер
         shell: pwsh
         env:
