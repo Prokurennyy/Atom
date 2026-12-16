@@ -88,6 +88,12 @@ try {
       Watch $p 40 'storm'
       Stop-Process -Id $p.Id
     }
+    { $_ -like 'walk*' } {
+      $prof = New-Profile $Mode
+      $p = Start-Atom $prof "extinfo-storm,$Mode" @($page, $page, $page)
+      Watch $p 40 $Mode
+      Stop-Process -Id $p.Id
+    }
     'storm-noframes' {
       $prof = New-Profile 'stormnf'
       $p = Start-Atom $prof 'extinfo-storm,noframes' @($page, $page, $page)

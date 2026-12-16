@@ -42,7 +42,7 @@ jobs:
           $sym = "srv*$env:RUNNER_TEMP\sym*https://msdl.microsoft.com/download/symbols;$((Resolve-Path target\release).Path)"
           Get-ChildItem -Recurse -Filter *.dmp smoke-* | Select-Object -First 3 | ForEach-Object {
             "===== $($_.FullName)"
-            & $cdb.FullName -z $_.FullName -y $sym -c ".ecxr; kn 40; lm m Embedded*; q" 2>&1 | Select-String -NotMatch '^\*\*\*|Symbol search|Deferred' | Select-Object -Last 70
+            & $cdb.FullName -z $_.FullName -y $sym -c ".ecxr; .lines -e; kpn 6; ub @rip L12; r; q" 2>&1 | Select-String -NotMatch '^\*\*\*|Symbol search|Deferred' | Select-Object -Last 70
           }
       - uses: actions/upload-artifact@v4
         if: always()

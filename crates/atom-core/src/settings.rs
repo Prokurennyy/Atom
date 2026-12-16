@@ -53,6 +53,10 @@ pub struct Settings {
     pub sleep_minutes: u32,
     /// Не усыплять вкладки, которые играют звук.
     pub keep_audio_awake: bool,
+    /// Через сколько секунд замораживать фоновую вкладку: 30, 60, 300 (по умолчанию), 900.
+    pub freeze_seconds: u32,
+    /// Эксперимент: память по каждой вкладке в окне памяти (выключено по умолчанию).
+    pub mem_per_tab: bool,
     /// Сайты, которые никогда не усыпляются и не замораживаются (мессенджеры, почта).
     pub keep_awake: Vec<String>,
     /// Режим эффективности Windows (EcoQoS) для свёрнутого Atom и замороженных вкладок.
@@ -119,6 +123,8 @@ impl Default for Settings {
             mem_counter: true,
             sleep_minutes: 5,
             keep_audio_awake: true,
+            freeze_seconds: crate::sleep::FREEZE_DEFAULT_SECS,
+            mem_per_tab: false,
             keep_awake: DEFAULT_KEEP_AWAKE.iter().map(|s| s.to_string()).collect(),
             efficiency: true,
             sleep_on_low_memory: true,

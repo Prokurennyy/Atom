@@ -46,7 +46,7 @@ mod imp {
     use super::{Clear, Proc, ProcKind, ScriptSlot};
     use crate::memory;
     use webview2_com::{
-        take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, ClearBrowsingDataCompletedHandler,
+        take_pwstr, AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler, ClearBrowsingDataCompletedHandler,
         GetProcessExtendedInfosCompletedHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
         TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
     };
@@ -76,6 +76,37 @@ mod imp {
             if let Ok(Some(id)) = webview2_com::wait_with_pump(rx) {
                 *slot.0.borrow_mut() = Some(id);
             }
+        }
+    }
+
+    /// Горячие клавиши браузера на уровне движка: срабатывают и при фокусе во вложенной
+    /// рамке, а сайт не может их подделать. `decide(клавиша, ctrl, shift, alt, повтор)`
+    /// возвращает «обработано» — тогда страница это нажатие не получит.
+    pub fn on_accelerator(view: &WebView, decide: impl Fn(u32, bool, bool, bool, bool) -> bool + 'static) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+        use wry::WebViewExtWindows;
+        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                args.KeyEventKind(&mut kind)?;
+                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
+                    return Ok(());
+                }
+                let mut vk = 0u32;
+                args.VirtualKey(&mut vk)?;
+                let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                let repeat = args.PhysicalKeyStatus(&mut status).is_ok() && status.WasKeyDown.as_bool();
+                let down = |k: i32| GetKeyState(k) < 0;
+                if decide(vk, down(0x11), down(0x10), down(0x12), repeat) {
+                    args.SetHandled(true)?;
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = view.controller().add_AcceleratorKeyPressed(&handler, &mut token);
         }
     }
 
@@ -239,11 +270,12 @@ mod imp {
     /// Процессы движка: номер, тип и главные кадры, которые обслуживает процесс страниц.
     /// Асинхронно: движок отвечает через мгновение.
     pub fn processes(view: &WebView, on_done: impl FnOnce(Vec<Proc>) + 'static) {
-        processes_opts(view, true, on_done)
+        processes_opts(view, 3, on_done)
     }
 
-    /// То же, `walk_frames: false` — без обхода кадров (для поиска причины сбоя).
-    pub fn processes_opts(view: &WebView, walk_frames: bool, on_done: impl FnOnce(Vec<Proc>) + 'static) {
+    /// То же с уровнем обхода кадров (для поиска причины сбоя):
+    /// 0 — без кадров, 1 — только перебор списка, 2 — номер каждого кадра, 3 — до главного кадра.
+    pub fn processes_opts(view: &WebView, walk: u8, on_done: impl FnOnce(Vec<Proc>) + 'static) {
         let env = unsafe {
             view.webview()
                 .cast::<ICoreWebView2_2>()
@@ -272,11 +304,20 @@ mod imp {
                             _ => ProcKind::Other,
                         };
                         let mut roots: Vec<u32> = Vec::new();
-                        if kind == ProcKind::Renderer && walk_frames {
+                        if kind == ProcKind::Renderer && walk > 0 {
                             if let Ok(it) = ext.AssociatedFrameInfos().and_then(|f| f.GetIterator()) {
                                 let mut has = BOOL::default();
                                 while it.HasCurrent(&mut has).is_ok() && has.as_bool() {
-                                    if let Some(root) = it.GetCurrent().ok().and_then(root_frame_id) {
+                                    let frame = it.GetCurrent().ok();
+                                    let root = match walk {
+                                        1 => None,
+                                        2 => frame.and_then(|f| f.cast::<ICoreWebView2FrameInfo2>().ok()).and_then(|f| {
+                                            let mut id = 0u32;
+                                            f.FrameId(&mut id).ok().map(|_| id)
+                                        }),
+                                        _ => frame.and_then(root_frame_id),
+                                    };
+                                    if let Some(root) = root {
                                         if !roots.contains(&root) {
                                             roots.push(root);
                                         }
@@ -333,9 +374,10 @@ mod imp {
     use super::{Clear, Proc, ScriptSlot};
     use wry::WebView;
     pub fn processes(_: &WebView, _: impl FnOnce(Vec<Proc>) + 'static) {}
-    pub fn processes_opts(_: &WebView, _: bool, _: impl FnOnce(Vec<Proc>) + 'static) {}
+    pub fn processes_opts(_: &WebView, _: u8, _: impl FnOnce(Vec<Proc>) + 'static) {}
     pub fn set_document_script(_: &WebView, _: &str, _: &ScriptSlot) {}
     pub fn install_blocker(_: &WebView, _: impl Fn(&str, &'static str, &str) -> bool + 'static) {}
+    pub fn on_accelerator(_: &WebView, _: impl Fn(u32, bool, bool, bool, bool) -> bool + 'static) {}
     pub fn set_blocking(_: &WebView, _: bool) {}
     pub fn on_navigation_completed(_: &WebView, _: impl Fn(bool, bool) + 'static) {}
     pub fn freeze(_: &WebView, _: bool) {}

@@ -50,6 +50,8 @@ pub struct Download {
     /// `progress`, `done` или `failed`.
     pub state: &'static str,
     pub time: u64,
+    /// Вкладка, которая начала загрузку: пока загрузка идёт, вкладка не засыпает.
+    pub tab: u64,
 }
 
 /// Данные, которые нужны и окну, и страницам (страницы отдаются из обработчика движка).
@@ -60,6 +62,10 @@ pub struct Shared {
     pub downloads: Mutex<Vec<Download>>,
     /// Движок блокировки рекламы. `None` — модуль выключен или списки ещё грузятся.
     pub blocker: RwLock<Option<Arc<Blocker>>>,
+    /// Списки фильтров не загрузились (нет интернета и сохранённых списков).
+    pub filters_failed: std::sync::atomic::AtomicBool,
+    /// Этот запуск — в безопасном режиме: модули и эксперименты выключены.
+    pub safe_mode: bool,
     /// Сайты, где HTTPS не открылся: на этот сеанс ходим туда по HTTP.
     pub http_ok: Mutex<HashSet<String>>,
 }
@@ -80,8 +86,12 @@ pub fn restart_needed(settings: &Settings) -> bool {
 
 /// Скрипт для каждой страницы (только главный кадр). Он ничего не делает, пока
 /// не случится событие, поэтому на работу сайта не влияет (правило 2).
-/// Отправляет только сигналы без данных: `!nav` — адрес сменился без перезагрузки,
-/// `!key|…` — горячая клавиша. Адрес Rust берёт сам у движка.
+/// Отправляет только сигналы без данных:
+/// - `!nav` — адрес сменился без перезагрузки;
+/// - `!key|…` — страница НЕ обработала сама горячую клавишу (Ctrl+H, Ctrl+D…). Atom
+///   примет сигнал, только если движок сам видел это нажатие (см. `ipc::PendingKey`);
+///   клавиши вкладок (Ctrl+T, Ctrl+W, Ctrl+Tab…) ловит только движок;
+/// - `!dirty` / `!clean` — на странице появился несохранённый ввод / форма отправлена.
 pub const PAGE_SCRIPT: &str = r#"(() => {
   if (window.__atom) return;
   Object.defineProperty(window, '__atom', { value: true });
@@ -94,23 +104,26 @@ pub const PAGE_SCRIPT: &str = r#"(() => {
   addEventListener('hashchange', () => ping('!nav'));
   addEventListener('keydown', (e) => {
     const key = e.key.toLowerCase();
-    const ctrl = e.ctrlKey && !e.altKey;
+    const ctrl = e.ctrlKey && !e.altKey && !e.metaKey;
     let a = '';
-    if ((ctrl && key === 'l') || (e.altKey && key === 'd') || key === 'f6') a = 'focus';
-    else if (e.altKey && key === 'home') a = 'home';
-    else if (ctrl && e.shiftKey && key === 't') a = 'reopen';
-    else if (ctrl && key === 't') a = 'newtab';
-    else if (ctrl && (key === 'w' || key === 'f4')) a = 'close';
-    else if (ctrl && key === 'tab') a = e.shiftKey ? 'prev' : 'next';
-    else if (ctrl && key === 'pagedown') a = 'next';
-    else if (ctrl && key === 'pageup') a = 'prev';
-    else if (ctrl && key === 'h') a = 'history';
-    else if (ctrl && key === 'j') a = 'downloads';
-    else if (ctrl && key === 'd') a = 'bookmark';
+    if ((ctrl && !e.shiftKey && key === 'l') || (e.altKey && !e.ctrlKey && key === 'd') || key === 'f6') a = 'focus';
+    else if (e.altKey && !e.ctrlKey && key === 'home') a = 'home';
+    else if (ctrl && !e.shiftKey && key === 'h') a = 'history';
+    else if (ctrl && !e.shiftKey && key === 'j') a = 'downloads';
+    else if (ctrl && !e.shiftKey && key === 'd') a = 'bookmark';
     else if (ctrl && e.shiftKey && key === 'o') a = 'bookmarks';
-    else if (ctrl && key >= '1' && key <= '9') a = 'tab' + key;
-    if (a) { e.preventDefault(); e.stopPropagation(); ping('!key|' + a); }
+    // Сначала клавишу обрабатывает сам сайт; браузеру — только если сайт её не занял.
+    if (a) setTimeout(() => { if (!e.defaultPrevented) ping('!key|' + a); }, 0);
   }, true);
+  let dirty = false;
+  addEventListener('input', (e) => {
+    if (dirty || !e.isTrusted) return;
+    const t = e.target;
+    if (t && (t.isContentEditable || t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && !['checkbox', 'radio', 'range', 'button', 'submit', 'search'].includes(t.type)))) {
+      dirty = true; ping('!dirty');
+    }
+  }, true);
+  addEventListener('submit', () => { if (dirty) { dirty = false; ping('!clean'); } }, true);
 })();"#;
 
 fn fill(html: &str, token: &str, lang: &str) -> String {
@@ -179,6 +192,10 @@ pub fn serve(req: &Request<Vec<u8>>, token: &str, shared: &Shared) -> Response<C
                 "adblock": s.adblock,
                 "adblock_allow": s.adblock_allow,
                 "filters_updated": s.filters_updated,
+                "filters_failed": shared.filters_failed.load(std::sync::atomic::Ordering::Relaxed),
+                "safe_mode": shared.safe_mode,
+                "freeze_seconds": s.freeze_seconds.to_string(),
+                "mem_per_tab": s.mem_per_tab,
                 "clean_links": s.clean_links,
                 "https_upgrade": s.https_upgrade,
                 "cookie_banners": s.cookie_banners,

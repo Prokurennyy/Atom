@@ -427,10 +427,10 @@ impl App {
             std::process::abort();
         }
         if hooks.extinfo_storm && n < 300 {
-            engine::processes_opts(&self.bar, !hooks.storm_noframes, |_| {});
+            engine::processes_opts(&self.bar, hooks.storm_walk, |_| {});
             for t in &self.tabs {
                 if let Some(v) = &t.view {
-                    engine::processes_opts(v, !hooks.storm_noframes, |_| {});
+                    engine::processes_opts(v, hooks.storm_walk, |_| {});
                 }
             }
         }

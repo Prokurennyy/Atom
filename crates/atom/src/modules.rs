@@ -253,7 +253,15 @@ fn filters_dir() -> PathBuf {
 /// Загружает движок блокировки в отдельном потоке. `on_ready` вызывается до двух раз:
 /// сразу с сохранённым движком и ещё раз, если списки устарели и скачаны заново
 /// (тогда со временем обновления). Скачивание — только при запуске (правило 3).
-pub fn spawn_filters(updated: u64, on_ready: impl Fn(Arc<Blocker>, Option<u64>) + Send + 'static) {
+/// Итог загрузки движка блокировки.
+pub enum FilterEvent {
+    /// Движок готов; со временем обновления списков, если их скачали.
+    Ready(Arc<Blocker>, Option<u64>),
+    /// Загрузка закончилась без движка: списков нет и скачать их не удалось.
+    Failed,
+}
+
+pub fn spawn_filters(updated: u64, on_event: impl Fn(FilterEvent) + Send + 'static) {
     std::thread::spawn(move || {
         let dir = filters_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -261,7 +269,7 @@ pub fn spawn_filters(updated: u64, on_ready: impl Fn(Arc<Blocker>, Option<u64>) 
         let cached = std::fs::read(&engine_path).ok().and_then(|b| Blocker::from_bytes(&b));
         let have_cache = cached.is_some();
         if let Some(b) = cached {
-            on_ready(Arc::new(b), None);
+            on_event(FilterEvent::Ready(Arc::new(b), None));
         }
         let stale = store::now().saturating_sub(updated) > filters::REFRESH_SECS;
         if have_cache && !stale {
@@ -287,6 +295,7 @@ pub fn spawn_filters(updated: u64, on_ready: impl Fn(Arc<Blocker>, Option<u64>) 
         }
         let lists: Vec<String> = filters::LISTS.iter().filter_map(|(name, _)| std::fs::read_to_string(dir.join(name)).ok()).collect();
         if lists.is_empty() {
+            on_event(FilterEvent::Failed); // ни старых списков, ни интернета
             return;
         }
         let blocker = Blocker::from_lists(lists);
@@ -294,6 +303,6 @@ pub fn spawn_filters(updated: u64, on_ready: impl Fn(Arc<Blocker>, Option<u64>) 
         if std::fs::write(&tmp, blocker.to_bytes()).is_ok() {
             let _ = std::fs::rename(&tmp, &engine_path);
         }
-        on_ready(Arc::new(blocker), downloaded.then(store::now));
+        on_event(FilterEvent::Ready(Arc::new(blocker), downloaded.then(store::now)));
     });
 }

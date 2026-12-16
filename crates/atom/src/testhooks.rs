@@ -15,7 +15,8 @@ use std::sync::OnceLock;
 pub struct Hooks {
     pub active: bool,
     pub extinfo_storm: bool,
-    pub storm_noframes: bool,
+    /// Уровень обхода кадров в `extinfo-storm`: `walk0`…`walk3` (по умолчанию 3).
+    pub storm_walk: u8,
     pub memory_stress: bool,
     pub crash_at_start: bool,
     /// Адреса для новых вкладок в `memory-stress` (`ATOM_TEST_URL`, иначе about:blank).
@@ -34,7 +35,7 @@ pub fn get() -> &'static Hooks {
         Hooks {
             active: true,
             extinfo_storm: has("extinfo-storm"),
-            storm_noframes: has("noframes"),
+            storm_walk: (0..=3u8).find(|n| has(&format!("walk{n}"))).unwrap_or(if has("noframes") { 0 } else { 3 }),
             memory_stress: has("memory-stress"),
             crash_at_start: has("crash-at-start"),
             url: std::env::var("ATOM_TEST_URL").unwrap_or_else(|_| "about:blank".into()),
