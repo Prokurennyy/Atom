@@ -47,6 +47,21 @@ jobs:
           cargo test -p atom-core --release -- --ignored real_lists --nocapture
       - name: Сборка
         run: cargo build --release --workspace
+      # K1: настоящий запуск Atom на Windows. Любой сбой останавливает сборку — релиз не выйдет.
+      - name: Проверка запуском (basic, ipc, memory, storm, safemode)
+        shell: pwsh
+        run: |
+          $fail = @()
+          foreach ($m in 'basic','ipc','memory','storm','safemode') {
+            pwsh .github/smoke.ps1 -Exe target\release\atom.exe -Mode $m -Out "smoke-$m"
+            if ($LASTEXITCODE -ne 0) { $fail += $m }
+          }
+          if ($fail) { Write-Host "::error::Не прошли проверки: $($fail -join ', ')"; exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: smoke-report
+          path: smoke-*
       - name: Готовые exe
         shell: bash
         run: |
