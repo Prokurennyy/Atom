@@ -59,6 +59,45 @@ pub fn sample(view: &WebView) -> Option<Usage> {
     Some(usage)
 }
 
+/// Номера всех процессов движка (главный, страницы, видеокарта, служебные).
+#[cfg(windows)]
+pub fn engine_pids(view: &WebView) -> Vec<u32> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Environment8, ICoreWebView2_2};
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+    let mut out = Vec::new();
+    unsafe {
+        let Some(infos) = view
+            .webview()
+            .cast::<ICoreWebView2_2>()
+            .and_then(|c| c.Environment())
+            .and_then(|e| e.cast::<ICoreWebView2Environment8>())
+            .and_then(|e| e.GetProcessInfos())
+            .ok()
+        else {
+            return out;
+        };
+        let mut count = 0u32;
+        if infos.Count(&mut count).is_err() {
+            return out;
+        }
+        for i in 0..count {
+            let mut pid = 0i32;
+            if let Ok(info) = infos.GetValueAtIndex(i) {
+                if info.ProcessId(&mut pid).is_ok() && pid > 0 {
+                    out.push(pid as u32);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn engine_pids(_view: &WebView) -> Vec<u32> {
+    Vec::new()
+}
+
 #[cfg(not(windows))]
 pub fn sample(_view: &WebView) -> Option<Usage> {
     None

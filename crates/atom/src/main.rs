@@ -92,8 +92,6 @@ enum UserEvent {
     NavDone(u64, bool, bool),
     /// Движок блокировки готов; со временем обновления списков, если их скачали.
     FiltersReady(Arc<Blocker>, Option<u64>),
-    /// Список процессов движка — для режима эффективности.
-    Processes(Vec<engine::Proc>),
     /// Windows сообщила, что памяти мало.
     LowMemory,
 }
@@ -195,6 +193,8 @@ struct App {
     /// Когда закрыть подсказки после ухода фокуса из адресной строки.
     suggest_close_at: Option<Instant>,
     low_memory_watch: bool,
+    /// Запрос памяти по вкладкам уже ушёл в движок — второй не шлём.
+    mem_detail_pending: bool,
 }
 
 fn main() {
@@ -291,6 +291,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         suggest_at: (0.0, 0.0),
         suggest_close_at: None,
         low_memory_watch: false,
+        mem_detail_pending: false,
     };
     if settings.sleep_on_low_memory {
         app.start_low_memory_watch();
@@ -383,7 +384,6 @@ impl App {
                 }
             }
             UserEvent::NavDone(id, ok, cancelled) => self.on_nav_done(id, ok, cancelled),
-            UserEvent::Processes(procs) => self.on_processes(procs),
             UserEvent::LowMemory => {
                 if self.shared.settings().sleep_on_low_memory {
                     self.unload_background();
@@ -790,7 +790,6 @@ impl App {
         self.push_tabs();
         self.save_session();
         self.check_memory_pressure();
-        self.apply_efficiency();
     }
 
     fn close_tab(&mut self, id: u64) {
@@ -878,7 +877,6 @@ impl App {
         }
         if any_due {
             self.check_memory_pressure();
-            self.apply_efficiency();
         }
     }
 
@@ -1110,7 +1108,8 @@ impl App {
             self.push_tabs();
             self.apply_efficiency(); // звук начался или кончился
         }
-        if memory_open {
+        if memory_open && !self.mem_detail_pending {
+            self.mem_detail_pending = true;
             let proxy = self.proxy.clone();
             engine::frame_memory(&self.bar, move |frames, other| {
                 let _ = proxy.send_event(UserEvent::MemoryDetail(frames, other));
@@ -1120,6 +1119,7 @@ impl App {
 
     /// Окно памяти: строка на каждую вкладку с памятью её процессов.
     fn on_memory_detail(&mut self, frames: Vec<(u32, u64)>, other: u64) {
+        self.mem_detail_pending = false;
         let mut assigned = 0u64;
         let mut bar_mem = 0u64;
         for t in &mut self.tabs {
@@ -1276,38 +1276,19 @@ impl App {
 
     // ───────────────────────── режим эффективности и нехватка памяти ─────────────────────────
 
-    /// Запросить процессы движка и решить, кому включить режим эффективности.
+    /// Режим эффективности: свёрнутому Atom — всем процессам движка, пока ничего не играет.
+    /// Если играет звук — только самому atom.exe: звук и видео идут через движок.
+    /// (Список процессов берём синхронно — тот же вызов, что у счётчика памяти.)
     fn apply_efficiency(&self) {
         if disabled("eff") {
             return;
         }
-        let proxy = self.proxy.clone();
-        engine::processes(&self.bar, move |procs| {
-            let _ = proxy.send_event(UserEvent::Processes(procs));
-        });
-    }
-
-    /// Свёрнутый Atom — экономичный режим всем процессам, кроме тех, что играют звук.
-    /// Окно открыто — только процессам страниц, где все вкладки в фоне.
-    fn on_processes(&mut self, procs: Vec<engine::Proc>) {
         let s = self.shared.settings();
-        let audio_frames: Vec<u32> = self.tabs.iter().filter(|t| t.audio).filter_map(|t| t.frame_id).collect();
-        let any_audio = !audio_frames.is_empty();
-        let background = |frame: &u32| {
-            self.tabs.iter().any(|t| t.frame_id == Some(*frame) && t.id != self.active && t.view.is_some() && !t.audio)
-        };
+        let audio = self.tabs.iter().any(|t| t.audio);
         power::set_eco(std::process::id(), s.efficiency && self.hidden);
-        for p in &procs {
-            let eco = s.efficiency
-                && match p.kind {
-                    engine::ProcKind::Renderer => {
-                        let plays = p.roots.iter().any(|r| audio_frames.contains(r));
-                        !plays && (self.hidden || (!p.roots.is_empty() && p.roots.iter().all(background)))
-                    }
-                    // Звук идёт через движок и служебный процесс — их не трогаем, пока играет.
-                    _ => self.hidden && !any_audio,
-                };
-            power::set_eco(p.pid, eco);
+        let eco = s.efficiency && self.hidden && !audio;
+        for pid in memory::engine_pids(&self.bar) {
+            power::set_eco(pid, eco);
         }
     }
 
