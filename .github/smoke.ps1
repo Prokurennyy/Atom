@@ -127,16 +127,16 @@ try {
       # Три вида загрузки: прямая ссылка, <a download> со страницы и настоящий файл с GitHub (через переадресацию).
       $prof = New-Profile 'download'
       $dl = Join-Path $env:USERPROFILE 'Downloads'
-      Remove-Item -ErrorAction SilentlyContinue (Join-Path $dl 'file.bin'), (Join-Path $dl 'file2.bin'), (Join-Path $dl 'atom-bench-windows-x64.exe')
+      Remove-Item -ErrorAction SilentlyContinue (Join-Path $dl '*')
       $gh = 'https://github.com/Prokurennyy/Atom/releases/download/v0.1.0-alpha.11/atom-bench-windows-x64.exe'
-      $p = Start-Atom $prof 'download' @('http://127.0.0.1:8123/file.bin', 'http://127.0.0.1:8123/dl.html', $gh)
+      $p = Start-Atom $prof 'download' @('http://127.0.0.1:8123/file.bin', 'http://127.0.0.1:8123/dl.html', $gh, 'http://ipv4.download.thinkbroadband.com/5MB.zip')
       Watch $p 40 'download'
       $p.CloseMainWindow() | Out-Null; Start-Sleep 3; if (-not $p.HasExited) { $p.Kill() }
       $log = Join-Path $prof 'test.log'
       if (Test-Path $log) { Get-Content $log | ForEach-Object { "[download] log: $_" } } else { "[download] test.log нет" }
       Copy-Item -ErrorAction SilentlyContinue $log $Out
       $miss = @()
-      foreach ($f in 'file.bin', 'file2.bin', 'atom-bench-windows-x64.exe') {
+      foreach ($f in 'file.bin', 'file2.bin', 'file3.bin', 'file4.bin', 'file5.txt', 'atom-bench-windows-x64.exe', '5MB.zip') {
         if (Test-Path (Join-Path $dl $f)) { "[download] скачан: $f" } else { $miss += $f }
       }
       Get-ChildItem $dl -ErrorAction SilentlyContinue | ForEach-Object { "[download] в папке: $($_.Name) $($_.Length)" }
