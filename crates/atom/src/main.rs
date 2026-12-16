@@ -1168,8 +1168,9 @@ impl App {
         let args = pages::STARTED_ARGS.get().cloned().unwrap_or_default();
         let proxy = self.proxy.clone();
         let rows = self.tabs.len() + 2;
+        let bounds = if kind == PopupKind::Suggest { self.suggest_bounds() } else { popup_bounds(w, kind, rows) };
         let popup = windows_options(WebViewBuilder::new_with_web_context(&mut self.context), &args, Theme::Dark)
-            .with_bounds(if kind == PopupKind::Suggest { self.suggest_bounds() } else { popup_bounds(w, kind, rows) })
+            .with_bounds(bounds)
             .with_html(html)
             .with_background_color((10, 10, 10, 255))
             .with_ipc_handler(move |req| {
@@ -1838,7 +1839,7 @@ fn content_bounds(width: f64, height: f64) -> Rect {
 fn popup_bounds(width: f64, kind: PopupKind, rows: usize) -> Rect {
     let (w, h) = match kind {
         PopupKind::Memory => (360.0, (126.0 + 37.0 * rows as f64).clamp(230.0, 560.0)),
-        PopupKind::Menu => (290.0, 318.0),
+        PopupKind::Menu | PopupKind::Suggest => (290.0, 318.0),
     };
     Rect {
         position: LogicalPosition::new((width - w - 12.0).max(0.0), BAR_HEIGHT + 6.0).into(),

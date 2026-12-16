@@ -26,6 +26,8 @@ pub struct Row {
     pub front: Phase,
     pub back: Phase,
     pub processes: usize,
+    /// Сколько прогонов вошло в медиану.
+    #[allow(dead_code)]
     pub rounds: usize,
 }
 
