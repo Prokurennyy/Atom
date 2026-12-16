@@ -1,0 +1,35 @@
+name: bench
+
+# Замер atom-bench на сервере GitHub: Atom против Chrome (Brave там не установлен).
+# Это виртуальная машина без видеокарты — цифры отличаются от домашнего ПК,
+# но соотношение браузеров и то, что Atom вообще запускается и открывает сайты, видно.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "--quick или пусто для полного замера"
+        required: false
+        default: "--quick"
+
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Сборка
+        run: cargo build --release -p atom -p atom-bench
+      - name: Замер
+        shell: pwsh
+        env:
+          ATOM_EXE: ${{ github.workspace }}\target\release\atom.exe
+        run: |
+          "" | .\target\release\atom-bench.exe ${{ inputs.mode }}
+          Get-ChildItem target\release\atom-bench-*.md | ForEach-Object { Get-Content $_.FullName -Encoding utf8 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: atom-bench-report
+          path: target/release/atom-bench-*
