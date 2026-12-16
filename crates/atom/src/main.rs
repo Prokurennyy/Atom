@@ -518,6 +518,27 @@ impl App {
             }
             "star" => self.toggle_bookmark(),
             "shield" => self.toggle_site_blocking(),
+            "awake_toggle" => {
+                self.close_popup();
+                if let Some(url) = self.active_view().and_then(|v| v.url().ok()).filter(|u| u.starts_with("http")) {
+                    let host = filters::host(&url);
+                    let on = self.shared.settings().keeps_awake(&url);
+                    self.update_settings(|s| {
+                        if on {
+                            s.keep_awake.retain(|h| !(host == *h || host.ends_with(&format!(".{h}"))));
+                        } else {
+                            s.keep_awake.push(host.clone());
+                        }
+                    });
+                    let now = Instant::now();
+                    for t in &mut self.tabs {
+                        if t.id != self.active && t.view.is_some() {
+                            t.next_check = Some(now);
+                        }
+                    }
+                }
+            }
+            "awake_remove" => self.update_settings(|s| s.keep_awake.retain(|h| h != arg)),
             "adblock_allow_clear" => {
                 self.update_settings(|s| s.adblock_allow.clear());
                 self.push_shield();
@@ -852,13 +873,22 @@ impl App {
             let audio = t.view.as_ref().is_some_and(engine::playing_audio);
             changed |= audio != t.audio;
             t.audio = audio;
-            let mut step = sleep::next_step(t.stage, now - t.hidden_at, audio, s.keep_audio_awake, s.sleep_minutes);
+            // Звук (если так настроено) и сайты из списка «не усыплять» держат вкладку живой.
+            let hold = (audio && s.keep_audio_awake) || s.keeps_awake(&t.url);
+            if hold && t.stage == Stage::Frozen {
+                // Сайт добавили в «не усыплять» уже после заморозки — будим.
+                if let Some(v) = &t.view {
+                    engine::freeze(v, false);
+                }
+                t.stage = Stage::Hidden;
+            }
+            let mut step = sleep::next_step(t.stage, now - t.hidden_at, hold, true, s.sleep_minutes);
             if step == Step::Freeze {
                 if let Some(v) = &t.view {
                     engine::freeze(v, true);
                 }
                 t.stage = Stage::Frozen;
-                step = sleep::next_step(t.stage, now - t.hidden_at, audio, s.keep_audio_awake, s.sleep_minutes);
+                step = sleep::next_step(t.stage, now - t.hidden_at, hold, true, s.sleep_minutes);
             }
             match step {
                 Step::Unload => {
@@ -1033,9 +1063,14 @@ impl App {
             self.hidden = minimized;
             let _ = self.bar.set_visible(!minimized);
             engine::freeze(&self.bar, minimized);
+            // Мессенджер (Discord, Telegram…) не замораживаем: в свёрнутом окне он должен
+            // получать сообщения. Остальные страницы движок замораживает.
+            let awake = self.tabs.iter().find(|t| t.id == self.active).is_some_and(|t| self.shared.settings().keeps_awake(&t.url));
             if let Some(v) = self.active_view() {
                 let _ = v.set_visible(!minimized);
-                engine::freeze(v, minimized);
+                if !awake || !minimized {
+                    engine::freeze(v, minimized);
+                }
             }
             if !minimized {
                 self.next_mem_poll = Instant::now();
@@ -1173,7 +1208,11 @@ impl App {
         let lang = self.language();
         let html = match kind {
             PopupKind::Memory => pages::memory(&self.token, &lang),
-            PopupKind::Menu => pages::menu(&self.token, &lang),
+            PopupKind::Menu => {
+                let url = self.active_view().and_then(|v| v.url().ok()).unwrap_or_default();
+                let awake = if url.starts_with("http") { self.shared.settings().keeps_awake(&url).to_string() } else { "null".into() };
+                pages::menu(&self.token, &lang).replace("__ATOM_AWAKE__", &awake)
+            }
             PopupKind::Suggest => pages::suggest(&self.token, &lang),
         };
         let args = pages::STARTED_ARGS.get().cloned().unwrap_or_default();
@@ -1312,10 +1351,10 @@ impl App {
 
     /// Выгрузить все фоновые вкладки (кроме играющих звук, если так настроено).
     fn unload_background(&mut self) {
-        let keep_audio = self.shared.settings().keep_audio_awake;
+        let s = self.shared.settings();
         let mut changed = false;
         for t in &mut self.tabs {
-            if t.id == self.active || t.view.is_none() || (keep_audio && t.audio) {
+            if t.id == self.active || t.view.is_none() || (s.keep_audio_awake && t.audio) || s.keeps_awake(&t.url) {
                 continue;
             }
             t.view = None;
@@ -1834,7 +1873,7 @@ fn content_bounds(width: f64, height: f64) -> Rect {
 fn popup_bounds(width: f64, kind: PopupKind, rows: usize) -> Rect {
     let (w, h) = match kind {
         PopupKind::Memory => (360.0, (126.0 + 37.0 * rows as f64).clamp(230.0, 560.0)),
-        PopupKind::Menu | PopupKind::Suggest => (290.0, 318.0),
+        PopupKind::Menu | PopupKind::Suggest => (290.0, 372.0),
     };
     Rect {
         position: LogicalPosition::new((width - w - 12.0).max(0.0), BAR_HEIGHT + 6.0).into(),

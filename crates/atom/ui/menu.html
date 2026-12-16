@@ -24,15 +24,18 @@
   const TOKEN = '__ATOM_TOKEN__';
   const send = (cmd) => window.ipc.postMessage(TOKEN + '|' + cmd + '|');
   const L = ({
-    ru: ['Новая вкладка', 'Открыть закрытую вкладку', 'Закладки', 'История', 'Загрузки', 'Настройки'],
-    uk: ['Нова вкладка', 'Відкрити закриту вкладку', 'Закладки', 'Історія', 'Завантаження', 'Налаштування'],
-    en: ['New tab', 'Reopen closed tab', 'Bookmarks', 'History', 'Downloads', 'Settings']
-  })[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || ['New tab', 'Reopen closed tab', 'Bookmarks', 'History', 'Downloads', 'Settings'];
-  const items = [['tab_new', 'Ctrl+T'], ['key_reopen', 'Ctrl+Shift+T'], null, ['open_bookmarks', 'Ctrl+Shift+O'], ['open_history', 'Ctrl+H'], ['open_downloads', 'Ctrl+J'], null, ['settings', '']];
+    ru: ['Новая вкладка', 'Открыть закрытую вкладку', 'Не усыплять этот сайт', 'Закладки', 'История', 'Загрузки', 'Настройки'],
+    uk: ['Нова вкладка', 'Відкрити закриту вкладку', 'Не присипляти цей сайт', 'Закладки', 'Історія', 'Завантаження', 'Налаштування'],
+    en: ['New tab', 'Reopen closed tab', 'Keep this site awake', 'Bookmarks', 'History', 'Downloads', 'Settings']
+  })[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || ['New tab', 'Reopen closed tab', 'Keep this site awake', 'Bookmarks', 'History', 'Downloads', 'Settings'];
+  // null — на этой вкладке не сайт; true/false — сайт в списке «не усыплять» или нет.
+  const AWAKE = __ATOM_AWAKE__;
+  const items = [['tab_new', 'Ctrl+T'], ['key_reopen', 'Ctrl+Shift+T'], null, ['awake_toggle', AWAKE ? '\u2713' : ''], null, ['open_bookmarks', 'Ctrl+Shift+O'], ['open_history', 'Ctrl+H'], ['open_downloads', 'Ctrl+J'], null, ['settings', '']];
   const card = document.getElementById('card');
   let n = 0;
   for (const it of items) {
     if (!it) { card.appendChild(document.createElement('hr')); continue; }
+    if (it[0] === 'awake_toggle' && AWAKE === null) { n++; card.lastChild.remove(); continue; }
     const b = document.createElement('button');
     const name = document.createElement('span'); name.textContent = L[n++];
     const k = document.createElement('span'); k.className = 'k'; k.textContent = it[1];

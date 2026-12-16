@@ -193,6 +193,7 @@ pub fn serve(req: &Request<Vec<u8>>, token: &str, shared: &Shared) -> Response<C
                 "mem_counter": s.mem_counter,
                 "sleep_minutes": s.sleep_minutes.to_string(),
                 "keep_audio_awake": s.keep_audio_awake,
+                "keep_awake": s.keep_awake,
                 "efficiency": s.efficiency,
                 "sleep_on_low_memory": s.sleep_on_low_memory,
                 "shared_processes": s.shared_processes,

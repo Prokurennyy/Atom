@@ -53,6 +53,8 @@ pub struct Settings {
     pub sleep_minutes: u32,
     /// Не усыплять вкладки, которые играют звук.
     pub keep_audio_awake: bool,
+    /// Сайты, которые никогда не усыпляются и не замораживаются (мессенджеры, почта).
+    pub keep_awake: Vec<String>,
     /// Режим эффективности Windows (EcoQoS) для свёрнутого Atom и замороженных вкладок.
     pub efficiency: bool,
     /// Усыплять фоновые вкладки сразу, когда Windows не хватает памяти.
@@ -95,6 +97,17 @@ pub struct Settings {
     pub last_update_check: u64,
 }
 
+/// Мессенджеры: в фоне должны получать сообщения, поэтому по умолчанию не засыпают.
+pub const DEFAULT_KEEP_AWAKE: &[&str] = &[
+    "discord.com",
+    "web.telegram.org",
+    "web.whatsapp.com",
+    "app.slack.com",
+    "messenger.com",
+    "teams.microsoft.com",
+    "teams.live.com",
+];
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -106,6 +119,7 @@ impl Default for Settings {
             mem_counter: true,
             sleep_minutes: 5,
             keep_audio_awake: true,
+            keep_awake: DEFAULT_KEEP_AWAKE.iter().map(|s| s.to_string()).collect(),
             efficiency: true,
             sleep_on_low_memory: true,
             shared_processes: false,
@@ -142,6 +156,15 @@ impl Settings {
             Some(l @ ("ru" | "uk" | "en")) => l,
             _ => "",
         }
+    }
+
+    /// Не усыплять ли страницу с этим адресом: сайт из списка или его поддомен.
+    pub fn keeps_awake(&self, url: &str) -> bool {
+        if !url.starts_with("http") {
+            return false;
+        }
+        let host = crate::filters::host(url);
+        self.keep_awake.iter().any(|s| host == *s || host.ends_with(&format!(".{s}")))
     }
 
     /// Выключена ли блокировка на этом сайте (хост без `www.`).
@@ -288,5 +311,14 @@ mod tests {
         let old: Settings = serde_json::from_str("{\"search_engine\": \"google\"}").unwrap();
         assert!(old.auto_update);
         assert_eq!(old.last_update_check, 0);
+    }
+
+    #[test]
+    fn messengers_stay_awake() {
+        let s = Settings::default();
+        assert!(s.keeps_awake("https://discord.com/channels/1/2"));
+        assert!(s.keeps_awake("https://ptb.discord.com/app"));
+        assert!(!s.keeps_awake("https://notdiscord.com/"));
+        assert!(!s.keeps_awake("https://www.youtube.com/"));
     }
 }
