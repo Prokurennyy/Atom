@@ -1,15 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>download</title>
 <a id="a" href="file2.bin" download>file2</a>
 <a id="b" href="file3.bin" target="_blank">file3 в новой вкладке</a>
-<a id="d" href="data:text/plain,hello" download="file5.txt">data</a>
 <script>
-const at = (ms, f) => setTimeout(f, ms);
-at(1500, () => document.getElementById('a').click());
-at(3000, () => document.getElementById('b').click());
-at(4500, () => { // файл, созданный скриптом
-  const url = URL.createObjectURL(new Blob(['blob-file'], { type: 'application/octet-stream' }));
-  const l = Object.assign(document.createElement('a'), { href: url, download: 'file4.bin' });
-  document.body.append(l); l.click();
-});
-at(6000, () => document.getElementById('d').click());
+setTimeout(() => document.getElementById('a').click(), 1500);
+setTimeout(() => document.getElementById('b').click(), 3000);
 </script>

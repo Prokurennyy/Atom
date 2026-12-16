@@ -129,7 +129,7 @@ try {
       $dl = Join-Path $env:USERPROFILE 'Downloads'
       Remove-Item -ErrorAction SilentlyContinue (Join-Path $dl '*')
       $gh = 'https://github.com/Prokurennyy/Atom/releases/download/v0.1.0-alpha.11/atom-bench-windows-x64.exe'
-      $p = Start-Atom $prof 'download' @('http://127.0.0.1:8123/file.bin', 'http://127.0.0.1:8123/dl.html', $gh, 'http://ipv4.download.thinkbroadband.com/5MB.zip')
+      $p = Start-Atom $prof 'download' @('http://127.0.0.1:8123/file.bin', 'http://127.0.0.1:8123/dl.html', 'http://127.0.0.1:8123/blob.html', 'http://127.0.0.1:8123/data.html', $gh, 'http://ipv4.download.thinkbroadband.com/5MB.zip')
       Watch $p 40 'download'
       $p.CloseMainWindow() | Out-Null; Start-Sleep 3; if (-not $p.HasExited) { $p.Kill() }
       $log = Join-Path $prof 'test.log'
