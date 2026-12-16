@@ -15,11 +15,14 @@
 mod engine;
 mod fatal;
 mod memory;
+mod modules;
 mod pages;
 mod updater;
 
 use atom_core::{
     bookmarks::Bookmarks,
+    filters::{self, Blocker},
+    privacy,
     history::History,
     omnibox,
     session::{SavedTab, SavedWindow, Session},
@@ -29,8 +32,12 @@ use atom_core::{
 };
 use pages::{Download, Shared};
 use std::{
+    collections::HashSet,
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::{Duration, Instant},
 };
 use tao::{
@@ -70,6 +77,25 @@ enum UserEvent {
     UpdateChecked(Option<u64>, Option<updater::Found>, bool),
     /// Память страниц по главным кадрам и память остальных процессов движка.
     MemoryDetail(Vec<(u32, u64)>, u64),
+    /// На вкладке заблокирован запрос или началась новая страница (обновить щит).
+    Blocked(u64),
+    /// Открыть во вкладке другой адрес: HTTPS-версию или ссылку без слежки.
+    Redirect(u64, String),
+    /// Навигация закончилась: успех, отменена.
+    NavDone(u64, bool, bool),
+    /// Движок блокировки готов; со временем обновления списков, если их скачали.
+    FiltersReady(Arc<Blocker>, Option<u64>),
+}
+
+/// Что знают о вкладке обработчики движка (они живут вне главного цикла).
+#[derive(Default)]
+struct TabNet {
+    /// Сколько запросов заблокировано на текущей странице.
+    blocked: AtomicU32,
+    /// Адрес, на который идёт вкладка: сам документ страницы никогда не блокируем.
+    main_url: Mutex<String>,
+    /// HTTP-адрес, который мы перевели на HTTPS: если HTTPS не откроется — вернёмся.
+    upgraded: Mutex<Option<String>>,
 }
 
 struct Tab {
@@ -88,6 +114,11 @@ struct Tab {
     history_url: String,
     frame_id: Option<u32>,
     mem: u64,
+    net: Arc<TabNet>,
+    /// Скрипт модулей в движке этой вкладки.
+    script: engine::ScriptSlot,
+    /// Исключения и запрет общих правил для скрытия рекламы на текущей странице.
+    cosmetic: Option<(HashSet<String>, bool)>,
 }
 
 impl Tab {
@@ -106,6 +137,9 @@ impl Tab {
             history_url: String::new(),
             frame_id: None,
             mem: 0,
+            net: Arc::new(TabNet::default()),
+            script: engine::ScriptSlot::default(),
+            cosmetic: None,
         }
     }
 }
@@ -136,6 +170,11 @@ struct App {
     next_mem_poll: Instant,
     next_download_id: u64,
     last_window: Option<SavedWindow>,
+    /// Скрипт включённых модулей для страниц (пустой — модулей нет).
+    module_js: String,
+    /// Когда обновить щит на панели (счётчик заблокированного), не чаще 3 раз в секунду.
+    shield_at: Option<Instant>,
+    filters_loading: bool,
 }
 
 fn main() {
@@ -158,6 +197,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         bookmarks: Mutex::new(Bookmarks::open(&dir.join("bookmarks.json"))),
         downloads: Mutex::new(Vec::new()),
         settings: RwLock::new(settings.clone()),
+        blocker: RwLock::new(None),
+        http_ok: Mutex::new(HashSet::new()),
     });
     let mut session: Session = store::load_json(&dir.join("session.json"));
     if !settings.restore_session() {
@@ -222,7 +263,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         next_mem_poll: Instant::now() + Duration::from_secs(2),
         next_download_id: 1,
         last_window: saved,
+        module_js: String::new(),
+        shield_at: None,
+        filters_loading: false,
     };
+    app.module_js = app.build_module_js();
+    // Блокировка рекламы: движок грузится в фоне, только если модуль включён (правило 2).
+    if settings.adblock {
+        app.ensure_filters();
+    }
     engine::configure_profile(&app.bar, settings.save_passwords, settings.autofill);
 
     // Вкладки: первый запуск — приветствие; иначе прошлый сеанс (все спят, грузится
@@ -285,6 +334,29 @@ impl App {
             UserEvent::DownloadFinished(url, path, ok) => self.on_download_finished(url, path, ok),
             UserEvent::UpdateChecked(checked, found, manual) => self.on_update_checked(checked, found, manual),
             UserEvent::MemoryDetail(frames, other) => self.on_memory_detail(frames, other),
+            UserEvent::Blocked(id) => {
+                if id == self.active && self.shield_at.is_none() {
+                    self.shield_at = Some(Instant::now() + Duration::from_millis(300));
+                }
+            }
+            UserEvent::Redirect(id, url) => {
+                if let Some(v) = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.view.as_ref()) {
+                    let _ = v.load_url(&url);
+                }
+            }
+            UserEvent::NavDone(id, ok, cancelled) => self.on_nav_done(id, ok, cancelled),
+            UserEvent::FiltersReady(blocker, updated) => {
+                self.filters_loading = false;
+                if let Some(time) = updated {
+                    self.update_settings(|s| s.filters_updated = time);
+                }
+                // Модуль успели выключить, пока грузились списки, — движок не держим.
+                if self.shared.settings().adblock {
+                    if let Ok(mut b) = self.shared.blocker.write() {
+                        *b = Some(blocker);
+                    }
+                }
+            }
         }
     }
 
@@ -293,11 +365,15 @@ impl App {
         if now >= self.next_mem_poll {
             self.poll_memory();
         }
+        if self.shield_at.is_some_and(|t| now >= t) {
+            self.shield_at = None;
+            self.push_shield();
+        }
         self.tick_tabs();
     }
 
     fn control_flow(&self) -> ControlFlow {
-        let mut next: Option<Instant> = self.tabs.iter().filter_map(|t| t.next_check).min();
+        let mut next: Option<Instant> = self.tabs.iter().filter_map(|t| t.next_check).chain(self.shield_at).min();
         if self.mem_counter_on() && !self.hidden {
             next = Some(next.map_or(self.next_mem_poll, |n| n.min(self.next_mem_poll)));
         }
@@ -317,6 +393,16 @@ impl App {
                     }
                 }
                 s if s.starts_with("key|") => self.on_key(&s[4..]),
+                "css" => {
+                    if let Source::Tab(id) = from {
+                        self.inject_page_css(id);
+                    }
+                }
+                s if s.starts_with("cls|") && s.len() < 400_000 => {
+                    if let Source::Tab(id) = from {
+                        self.inject_generic_css(id, &s[4..]);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -336,6 +422,7 @@ impl App {
                 self.sync_address();
                 self.show_update_button();
                 self.push_downloads();
+                self.push_shield();
                 self.next_mem_poll = Instant::now();
             }
             "go" => {
@@ -367,6 +454,16 @@ impl App {
                 self.on_key("reopen");
             }
             "star" => self.toggle_bookmark(),
+            "shield" => self.toggle_site_blocking(),
+            "adblock_allow_clear" => {
+                self.update_settings(|s| s.adblock_allow.clear());
+                self.push_shield();
+            }
+            "open_scripts" => {
+                let dir = modules::ensure_scripts_dir();
+                let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+            }
+            "reload_scripts" => self.apply_modules(),
             "mem" => self.toggle_popup(PopupKind::Memory),
             "menu" => self.toggle_popup(PopupKind::Menu),
             "popup_close" => self.close_popup(),
@@ -491,21 +588,23 @@ impl App {
         }
     }
 
-    /// Создаёт веб-панель вкладки.
-    fn build_view(&mut self, id: u64, url: &str, visible: bool) -> Option<WebView> {
+    /// Создаёт веб-панель вкладки: обработчики, перехват запросов, скрипт модулей —
+    /// и только потом открывает адрес, чтобы первая же страница получила всё это.
+    fn build_view(&mut self, id: u64, url: &str, visible: bool, net: &Arc<TabNet>) -> Option<(WebView, engine::ScriptSlot)> {
         let (w, h) = logical_size(&self.window);
         let s = self.shared.settings();
         let args = pages::STARTED_ARGS.get().cloned().unwrap_or_default();
         let (shared, token) = (self.shared.clone(), self.token.clone());
         let p = self.proxy.clone();
-        let (p_load, p_title, p_open, p_dl, p_done) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
+        let (p_load, p_title, p_open, p_dl, p_done, p_nav) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
+        let (nav_shared, nav_net) = (self.shared.clone(), net.clone());
         let view = windows_options(WebViewBuilder::new_with_web_context(&mut self.context), &args, site_theme(s.dark_mode()))
             .with_bounds(content_bounds(w, h))
             .with_visible(visible)
             .with_background_color((10, 10, 10, 255)) // без белой вспышки до загрузки
             .with_custom_protocol("atom".into(), move |_id, req| pages::serve(&req, &token, &shared))
-            .with_url(url)
             .with_initialization_script_for_main_only(pages::PAGE_SCRIPT, true)
+            .with_navigation_handler(move |url| navigation_allowed(id, &url, &nav_shared, &nav_net, &p_nav))
             .with_ipc_handler(move |req| {
                 // Адрес отправителя сообщает сам движок, сайт его подделать не может.
                 let trusted = req.uri().to_string().starts_with(pages::ORIGIN);
@@ -532,7 +631,19 @@ impl App {
             })
             .build_as_child(&self.window)
             .ok()?;
-        Some(view)
+
+        // Блокировка рекламы: решатель подключён всегда, перехват — только при включённом модуле.
+        let (b_shared, b_net, p_block) = (self.shared.clone(), net.clone(), self.proxy.clone());
+        engine::install_blocker(&view, move |uri, kind, source| should_block(id, uri, kind, source, &b_shared, &b_net, &p_block));
+        engine::set_blocking(&view, s.adblock);
+        let p_nav_done = self.proxy.clone();
+        engine::on_navigation_completed(&view, move |ok, cancelled| {
+            let _ = p_nav_done.send_event(UserEvent::NavDone(id, ok, cancelled));
+        });
+        let slot = engine::ScriptSlot::default();
+        engine::set_document_script(&view, &self.module_js, &slot);
+        let _ = view.load_url(url);
+        Some((view, slot))
     }
 
     /// Новая вкладка. `after_active` — открыть рядом с текущей (ссылки), иначе в конце.
@@ -540,14 +651,15 @@ impl App {
         self.close_popup();
         let id = self.next_id;
         self.next_id += 1;
-        let view = self.build_view(id, url, false);
         let mut tab = Tab::asleep(id, url, "");
-        tab.frame_id = view.as_ref().and_then(engine::main_frame_id);
-        if view.is_some() {
+        let built = self.build_view(id, url, false, &tab.net.clone());
+        if let Some((view, slot)) = built {
+            tab.frame_id = engine::main_frame_id(&view);
             tab.stage = Stage::Hidden;
             tab.next_check = Some(Instant::now() + sleep::FREEZE_AFTER);
+            tab.view = Some(view);
+            tab.script = slot;
         }
-        tab.view = view;
         let pos = match (after_active, self.index(self.active)) {
             (true, Some(i)) => i + 1,
             _ => self.tabs.len(),
@@ -581,10 +693,14 @@ impl App {
             // Спящая вкладка просыпается: движок создаётся заново по сохранённому адресу.
             let url = self.tabs[idx].url.clone();
             let url = if url.is_empty() { pages::START_URL.to_string() } else { url };
-            let view = self.build_view(id, &url, true);
+            let net = self.tabs[idx].net.clone();
+            let built = self.build_view(id, &url, true, &net);
             let tab = &mut self.tabs[idx];
-            tab.frame_id = view.as_ref().and_then(engine::main_frame_id);
-            tab.view = view;
+            if let Some((view, slot)) = built {
+                tab.frame_id = engine::main_frame_id(&view);
+                tab.view = Some(view);
+                tab.script = slot;
+            }
         } else if let Some(v) = &self.tabs[idx].view {
             if self.tabs[idx].stage == Stage::Frozen {
                 engine::freeze(v, false);
@@ -600,6 +716,7 @@ impl App {
             let _ = v.focus();
         }
         self.sync_address();
+        self.push_shield();
         self.update_window_title();
         self.push_tabs();
         self.save_session();
@@ -727,6 +844,7 @@ impl App {
         }
         if id == self.active {
             self.sync_address();
+            self.push_shield();
             self.update_window_title();
         }
         self.push_tabs();
@@ -1121,6 +1239,15 @@ impl App {
             "autofill" => s.autofill = on,
             "sleep_minutes" => s.sleep_minutes = value.parse().ok().filter(|m| [0, 1, 5, 15, 30].contains(m)).unwrap_or(s.sleep_minutes),
             "history_days" => s.history_days = value.parse().ok().filter(|d| [0, 30, 90].contains(d)).unwrap_or(s.history_days),
+            "adblock" => s.adblock = on,
+            "clean_links" => s.clean_links = on,
+            "https_upgrade" => s.https_upgrade = on,
+            "cookie_banners" => s.cookie_banners = on,
+            "yt_ads" => s.yt_ads = on,
+            "yt_shorts" => s.yt_shorts = on,
+            "sponsorblock" => s.sponsorblock = on,
+            "click_to_load" => s.click_to_load = on,
+            "user_scripts" => s.user_scripts = on,
             _ => known = false,
         });
         if !known {
@@ -1155,6 +1282,21 @@ impl App {
                     self.close_popup();
                 }
             }
+            "adblock" => {
+                for t in &self.tabs {
+                    if let Some(v) = &t.view {
+                        engine::set_blocking(v, on);
+                    }
+                }
+                if on {
+                    self.ensure_filters();
+                } else if let Ok(mut b) = self.shared.blocker.write() {
+                    *b = None; // память движка освобождается сразу (правило 4)
+                }
+                self.apply_modules();
+                self.push_shield();
+            }
+            "cookie_banners" | "yt_ads" | "yt_shorts" | "sponsorblock" | "click_to_load" | "user_scripts" => self.apply_modules(),
             "sleep_minutes" | "keep_audio_awake" => {
                 // Пересчитать расписание сна фоновых вкладок по новым правилам.
                 let now = Instant::now();
@@ -1170,6 +1312,131 @@ impl App {
         self.with_active_view(|v| {
             let _ = v.evaluate_script(&format!("window.atomRestartNeeded && atomRestartNeeded({needed})"));
         });
+    }
+
+    // ───────────────────────── модули ─────────────────────────
+
+    fn build_module_js(&self) -> String {
+        let s = self.shared.settings();
+        let user = if s.user_scripts { modules::load_user_scripts() } else { String::new() };
+        modules::page_script(&s, s.ui_language(), &user)
+    }
+
+    /// Пересобрать скрипт модулей и поставить его всем живым вкладкам.
+    /// Работает со следующей загрузки страницы.
+    fn apply_modules(&mut self) {
+        self.module_js = self.build_module_js();
+        for t in &self.tabs {
+            if let Some(v) = &t.view {
+                engine::set_document_script(v, &self.module_js, &t.script);
+            }
+        }
+    }
+
+    fn ensure_filters(&mut self) {
+        let loaded = self.shared.blocker.read().map(|b| b.is_some()).unwrap_or(false);
+        if self.filters_loading || loaded {
+            return;
+        }
+        self.filters_loading = true;
+        let proxy = self.proxy.clone();
+        let updated = self.shared.settings().filters_updated;
+        modules::spawn_filters(updated, move |blocker, time| {
+            let _ = proxy.send_event(UserEvent::FiltersReady(blocker, time));
+        });
+    }
+
+    fn blocker(&self) -> Option<Arc<Blocker>> {
+        if !self.shared.settings.read().map(|s| s.adblock).unwrap_or(false) {
+            return None;
+        }
+        self.shared.blocker.read().ok().and_then(|b| b.clone())
+    }
+
+    /// Страница только началась и просит CSS, который прячет рекламу на этом сайте.
+    fn inject_page_css(&mut self, id: u64) {
+        let Some(blocker) = self.blocker() else { return };
+        let s = self.shared.settings();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        let Some(url) = tab.view.as_ref().and_then(|v| v.url().ok()) else { return };
+        if !url.starts_with("http") || s.adblock_allowed(&filters::host(&url)) {
+            tab.cosmetic = None;
+            return;
+        }
+        let (css, exceptions, generichide) = blocker.page_css(&url);
+        tab.cosmetic = Some((exceptions, generichide));
+        if let Some(v) = &tab.view {
+            add_css(v, &css);
+        }
+    }
+
+    /// Страница загрузилась и прислала свои классы и id: прячем рекламу по общим правилам.
+    fn inject_generic_css(&mut self, id: u64, names: &str) {
+        let Some(blocker) = self.blocker() else { return };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { return };
+        let Some((exceptions, generichide)) = &tab.cosmetic else { return };
+        if *generichide {
+            return;
+        }
+        let css = blocker.generic_css(names, exceptions);
+        if let Some(v) = &tab.view {
+            add_css(v, &css);
+        }
+    }
+
+    /// Щит на панели: сколько заблокировано на странице и выключена ли блокировка на сайте.
+    fn push_shield(&self) {
+        let s = self.shared.settings();
+        let tab = self.tabs.iter().find(|t| t.id == self.active);
+        let url = tab.and_then(|t| t.view.as_ref()).and_then(|v| v.url().ok()).or_else(|| tab.map(|t| t.url.clone())).unwrap_or_default();
+        let js = if !s.adblock || !url.starts_with("http") {
+            "atom.setShield(null)".to_string()
+        } else {
+            let off = s.adblock_allowed(&filters::host(&url));
+            let n = tab.map(|t| t.net.blocked.load(Ordering::Relaxed)).unwrap_or(0);
+            format!("atom.setShield({{n: {n}, off: {off}}})")
+        };
+        let _ = self.bar.evaluate_script(&format!("window.atom && atom.setShield && {js}"));
+    }
+
+    /// Кнопка-щит: выключить или включить блокировку на этом сайте и перезагрузить.
+    fn toggle_site_blocking(&mut self) {
+        let Some(url) = self.active_view().and_then(|v| v.url().ok()) else { return };
+        if !url.starts_with("http") {
+            return;
+        }
+        let host = filters::host(&url);
+        self.update_settings(|s| {
+            if let Some(i) = s.adblock_allow.iter().position(|h| *h == host) {
+                s.adblock_allow.remove(i);
+            } else {
+                s.adblock_allow.push(host.clone());
+            }
+        });
+        self.push_shield();
+        self.with_active_view(|v| {
+            let _ = v.reload();
+        });
+    }
+
+    /// «Всегда HTTPS»: если HTTPS-версия не открылась — один раз возвращаемся на HTTP.
+    fn on_nav_done(&mut self, id: u64, ok: bool, cancelled: bool) {
+        if cancelled {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { return };
+        let upgraded = tab.net.upgraded.lock().ok().and_then(|mut u| u.take());
+        if ok {
+            return;
+        }
+        if let Some(http) = upgraded {
+            if let Ok(mut set) = self.shared.http_ok.lock() {
+                set.insert(filters::host(&http));
+            }
+            if let Some(v) = &tab.view {
+                let _ = v.load_url(&http);
+            }
+        }
     }
 
     // ───────────────────────── обновления ─────────────────────────
@@ -1213,6 +1480,81 @@ impl App {
         let version = serde_json::to_string(version).unwrap_or_else(|_| "\"\"".into());
         let _ = self.bar.evaluate_script(&format!("window.atom && atom.showUpdate({version}, {ready})"));
     }
+}
+
+/// Решение о навигации главного кадра (вызывает движок до перехода).
+/// HTTP → HTTPS и ссылки без слежки: отменяем переход и открываем исправленный адрес.
+fn navigation_allowed(id: u64, url: &str, shared: &Shared, net: &TabNet, proxy: &EventLoopProxy<UserEvent>) -> bool {
+    if url.starts_with(pages::ORIGIN) || !url.starts_with("http") {
+        return true;
+    }
+    let (https, clean) = shared.settings.read().map(|s| (s.https_upgrade, s.clean_links)).unwrap_or((false, false));
+    if https {
+        if let Some(secure) = privacy::https_upgrade(url) {
+            let http_ok = shared.http_ok.lock().map(|s| s.contains(&filters::host(url))).unwrap_or(true);
+            if !http_ok {
+                if let Ok(mut u) = net.upgraded.lock() {
+                    *u = Some(url.to_string());
+                }
+                let _ = proxy.send_event(UserEvent::Redirect(id, secure));
+                return false;
+            }
+        }
+    }
+    if clean {
+        if let Some(cleaned) = privacy::clean_url(url) {
+            let _ = proxy.send_event(UserEvent::Redirect(id, cleaned));
+            return false;
+        }
+    }
+    if let Ok(mut m) = net.main_url.lock() {
+        *m = url.to_string();
+    }
+    net.blocked.store(0, Ordering::Relaxed);
+    let _ = proxy.send_event(UserEvent::Blocked(id));
+    true
+}
+
+/// Решение о запросе страницы: блокировать ли рекламу или трекер.
+fn should_block(id: u64, uri: &str, kind: &str, source: &str, shared: &Shared, net: &TabNet, proxy: &EventLoopProxy<UserEvent>) -> bool {
+    if !uri.starts_with("http") || uri.starts_with(pages::ORIGIN) {
+        return false;
+    }
+    let main = net.main_url.lock().map(|m| m.clone()).unwrap_or_default();
+    let kind = if kind == "document" {
+        if uri == main || uri == source {
+            return false; // сама страница — никогда
+        }
+        "sub_frame"
+    } else {
+        kind
+    };
+    let page = if source.starts_with("http") { source } else { main.as_str() };
+    if page.is_empty() || page.starts_with(pages::ORIGIN) {
+        return false;
+    }
+    let host = filters::host(page);
+    let enabled = shared.settings.read().map(|s| s.adblock && !s.adblock_allowed(&host)).unwrap_or(false);
+    if !enabled {
+        return false;
+    }
+    let Some(blocker) = shared.blocker.read().ok().and_then(|b| b.clone()) else { return false };
+    if blocker.should_block(uri, page, kind) {
+        net.blocked.fetch_add(1, Ordering::Relaxed);
+        let _ = proxy.send_event(UserEvent::Blocked(id));
+        true
+    } else {
+        false
+    }
+}
+
+/// Вставить CSS в страницу (через помощника, которого поставил скрипт модулей).
+fn add_css(view: &WebView, css: &str) {
+    if css.is_empty() {
+        return;
+    }
+    let arg = serde_json::to_string(css).unwrap_or_default();
+    let _ = view.evaluate_script(&format!("window.__atomAddCss && __atomAddCss({arg})"));
 }
 
 /// Тема для сайтов: тёмная сообщает сайтам «пользователь хочет тёмное», и те, у кого

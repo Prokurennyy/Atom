@@ -61,6 +61,28 @@ pub struct Settings {
     pub save_passwords: bool,
     /// Автозаполнение форм (адреса, имена).
     pub autofill: bool,
+    /// Модуль: блокировка рекламы и трекеров.
+    pub adblock: bool,
+    /// Сайты, где блокировка выключена кнопкой-щитом («Починить страницу»).
+    pub adblock_allow: Vec<String>,
+    /// Когда последний раз скачивали списки фильтров (секунды Unix).
+    pub filters_updated: u64,
+    /// Модуль: убирать следящие параметры из ссылок (utm_*, fbclid…).
+    pub clean_links: bool,
+    /// Модуль: открывать сайты по HTTPS, если он есть.
+    pub https_upgrade: bool,
+    /// Модуль: отклонять и прятать баннеры cookie.
+    pub cookie_banners: bool,
+    /// Модуль YouTube: пропуск рекламы в видео.
+    pub yt_ads: bool,
+    /// Модуль YouTube: спрятать Shorts.
+    pub yt_shorts: bool,
+    /// Модуль YouTube: SponsorBlock — пропуск спонсорских вставок.
+    pub sponsorblock: bool,
+    /// Модуль: встроенные видео и посты соцсетей грузятся по клику.
+    pub click_to_load: bool,
+    /// Модуль: свои скрипты из папки `scripts`.
+    pub user_scripts: bool,
     /// Проверять обновления при запуске (не чаще раза в сутки).
     pub auto_update: bool,
     /// Когда последний раз проверяли обновления (секунды Unix).
@@ -82,6 +104,17 @@ impl Default for Settings {
             history_days: 90,
             save_passwords: true,
             autofill: true,
+            adblock: true,
+            adblock_allow: Vec::new(),
+            filters_updated: 0,
+            clean_links: true,
+            https_upgrade: true,
+            cookie_banners: true,
+            yt_ads: true,
+            yt_shorts: false,
+            sponsorblock: true,
+            click_to_load: false,
+            user_scripts: false,
             auto_update: true,
             last_update_check: 0,
         }
@@ -100,6 +133,11 @@ impl Settings {
             Some(l @ ("ru" | "uk" | "en")) => l,
             _ => "",
         }
+    }
+
+    /// Выключена ли блокировка на этом сайте (хост без `www.`).
+    pub fn adblock_allowed(&self, host: &str) -> bool {
+        self.adblock_allow.iter().any(|h| h == host)
     }
 
     pub fn restore_session(&self) -> bool {

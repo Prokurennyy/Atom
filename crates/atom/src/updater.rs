@@ -96,7 +96,7 @@ fn is_all_users() -> bool {
 }
 
 /// Запрос через системный `curl.exe` (по полному пути — чтобы не подменили через PATH).
-fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
     let mut cmd = Command::new(system.join("System32").join("curl.exe"));
     cmd.args(["-fsSL", "--max-time", "300", "-H", &format!("User-Agent: Atom/{VERSION}")]).args(args);

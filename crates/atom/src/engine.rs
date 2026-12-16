@@ -4,9 +4,17 @@
 //! - играет ли вкладка звук;
 //! - номер главного кадра вкладки — по нему память процессов делится по вкладкам;
 //! - память по процессам с привязкой к кадрам;
-//! - пароли, автозаполнение и очистка данных профиля.
+//! - пароли, автозаполнение и очистка данных профиля;
+//! - перехват запросов для блокировки рекламы;
+//! - скрипт модулей, который можно заменить на лету;
+//! - итог навигации (для отката «всегда HTTPS»).
 
+use std::{cell::RefCell, rc::Rc};
 use wry::WebView;
+
+/// Номер скрипта модулей в движке конкретной веб-панели (чтобы заменить или убрать).
+#[derive(Clone, Default)]
+pub struct ScriptSlot(Rc<RefCell<Option<String>>>);
 
 /// Что очистить в профиле движка.
 #[derive(Clone, Copy)]
@@ -17,13 +25,128 @@ pub enum Clear {
 
 #[cfg(windows)]
 mod imp {
-    use super::Clear;
+    use super::{Clear, ScriptSlot};
     use crate::memory;
     use webview2_com::{
-        ClearBrowsingDataCompletedHandler, GetProcessExtendedInfosCompletedHandler,
-        Microsoft::Web::WebView2::Win32::*, TrySuspendCompletedHandler,
+        take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, ClearBrowsingDataCompletedHandler,
+        GetProcessExtendedInfosCompletedHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+        TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
     };
-    use windows_core::{Interface, BOOL};
+    use windows::Win32::System::Com::IStream;
+    use windows_core::{w, Interface, BOOL, HSTRING, PWSTR};
+
+    /// Ставит скрипт, который движок выполняет в начале каждой страницы (и во вложенных
+    /// рамках), вместо прежнего. Пустой — просто убирает прежний. Ждёт ответа движка,
+    /// чтобы первая же страница новой вкладки получила скрипт.
+    pub fn set_document_script(view: &WebView, js: &str, slot: &ScriptSlot) {
+        let core = view.webview();
+        if let Some(old) = slot.0.borrow_mut().take() {
+            unsafe {
+                let _ = core.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(old));
+            }
+        }
+        if js.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |res, id| {
+            let _ = tx.send(res.ok().map(|_| id));
+            Ok(())
+        }));
+        let added = unsafe { core.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(js), &handler).is_ok() };
+        if added {
+            if let Ok(Some(id)) = webview2_com::wait_with_pump(rx) {
+                *slot.0.borrow_mut() = Some(id);
+            }
+        }
+    }
+
+    /// Тип запроса в терминах списков фильтров.
+    fn request_kind(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
+        match ctx {
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "document",
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
+            _ => "other",
+        }
+    }
+
+    /// Подключает решатель «блокировать ли запрос» (адрес, тип, адрес страницы).
+    /// Сам по себе ничего не перехватывает: перехват включает `set_blocking`.
+    pub fn install_blocker(view: &WebView, decide: impl Fn(&str, &'static str, &str) -> bool + 'static) {
+        let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
+            let (Some(sender), Some(args)) = (sender, args) else { return Ok(()) };
+            unsafe {
+                let request = args.Request()?;
+                let mut uri = PWSTR::null();
+                request.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                args.ResourceContext(&mut ctx)?;
+                let mut src = PWSTR::null();
+                let source = if sender.Source(&mut src).is_ok() { take_pwstr(src) } else { String::new() };
+                if decide(&uri, request_kind(ctx), &source) {
+                    let env = sender.cast::<ICoreWebView2_2>()?.Environment()?;
+                    let response = env.CreateWebResourceResponse(None::<&IStream>, 403, w!("Blocked"), w!(""))?;
+                    args.SetResponse(&response)?;
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = view.webview().add_WebResourceRequested(&handler, &mut token);
+        }
+    }
+
+    /// Включает или снимает перехват всех запросов страницы (и её рамок).
+    pub fn set_blocking(view: &WebView, on: bool) {
+        let core = view.webview();
+        let all = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+        let kinds = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL;
+        unsafe {
+            match core.cast::<ICoreWebView2_22>() {
+                Ok(c) => {
+                    let _ = c.RemoveWebResourceRequestedFilterWithRequestSourceKinds(w!("*"), all, kinds);
+                    if on {
+                        let _ = c.AddWebResourceRequestedFilterWithRequestSourceKinds(w!("*"), all, kinds);
+                    }
+                }
+                Err(_) => {
+                    let _ = core.RemoveWebResourceRequestedFilter(w!("*"), all);
+                    if on {
+                        let _ = core.AddWebResourceRequestedFilter(w!("*"), all);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Сообщает об окончании каждой навигации главного кадра: успех и «отменена ли».
+    pub fn on_navigation_completed(view: &WebView, done: impl Fn(bool, bool) + 'static) {
+        let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                unsafe {
+                    let mut ok = BOOL::default();
+                    let _ = args.IsSuccess(&mut ok);
+                    let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                    let _ = args.WebErrorStatus(&mut status);
+                    done(ok.as_bool(), status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED);
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = view.webview().add_NavigationCompleted(&handler, &mut token);
+        }
+    }
     use wry::{MemoryUsageLevel, WebView, WebViewExtWindows};
 
     pub fn freeze(view: &WebView, freeze: bool) {
@@ -167,8 +290,12 @@ pub use imp::*;
 
 #[cfg(not(windows))]
 mod imp {
-    use super::Clear;
+    use super::{Clear, ScriptSlot};
     use wry::WebView;
+    pub fn set_document_script(_: &WebView, _: &str, _: &ScriptSlot) {}
+    pub fn install_blocker(_: &WebView, _: impl Fn(&str, &'static str, &str) -> bool + 'static) {}
+    pub fn set_blocking(_: &WebView, _: bool) {}
+    pub fn on_navigation_completed(_: &WebView, _: impl Fn(bool, bool) + 'static) {}
     pub fn freeze(_: &WebView, _: bool) {}
     pub fn playing_audio(_: &WebView) -> bool {
         false

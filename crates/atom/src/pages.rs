@@ -7,6 +7,7 @@
 
 use atom_core::{
     bookmarks::Bookmarks,
+    filters::Blocker,
     history::History,
     settings::{SearchEngine, Settings},
 };
@@ -14,7 +15,8 @@ use serde::Serialize;
 use std::{
     borrow::Cow,
     hash::{BuildHasher, Hasher},
-    sync::{Mutex, OnceLock, RwLock},
+    collections::HashSet,
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 use wry::http::{header, Request, Response, StatusCode};
 
@@ -55,6 +57,10 @@ pub struct Shared {
     pub history: Mutex<History>,
     pub bookmarks: Mutex<Bookmarks>,
     pub downloads: Mutex<Vec<Download>>,
+    /// Движок блокировки рекламы. `None` — модуль выключен или списки ещё грузятся.
+    pub blocker: RwLock<Option<Arc<Blocker>>>,
+    /// Сайты, где HTTPS не открылся: на этот сеанс ходим туда по HTTP.
+    pub http_ok: Mutex<HashSet<String>>,
 }
 
 impl Shared {
@@ -165,6 +171,17 @@ pub fn serve(req: &Request<Vec<u8>>, token: &str, shared: &Shared) -> Response<C
                 "language": if s.ui_language().is_empty() { "auto" } else { s.ui_language() },
                 "startup": if s.restore_session() { "restore" } else { "new" },
                 "auto_update": s.auto_update,
+                "adblock": s.adblock,
+                "adblock_allow": s.adblock_allow,
+                "filters_updated": s.filters_updated,
+                "clean_links": s.clean_links,
+                "https_upgrade": s.https_upgrade,
+                "cookie_banners": s.cookie_banners,
+                "yt_ads": s.yt_ads,
+                "yt_shorts": s.yt_shorts,
+                "sponsorblock": s.sponsorblock,
+                "click_to_load": s.click_to_load,
+                "user_scripts": s.user_scripts,
                 "dark_sites": s.dark_mode(),
                 "no_autoplay": s.no_autoplay,
                 "reduce_motion": s.reduce_motion,

@@ -2,8 +2,10 @@
 //! Её можно собрать и прогнать тестами на любой системе.
 
 pub mod bookmarks;
+pub mod filters;
 pub mod history;
 pub mod omnibox;
+pub mod privacy;
 pub mod session;
 pub mod sleep;
 pub mod store;
