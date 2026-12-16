@@ -35,6 +35,16 @@ jobs:
           "ATOM_NUM_VERSION=$(($v -split '-')[0])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Тесты
         run: cargo test -p atom-core
+      - name: Замер блокировщика на настоящих списках
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force lists | Out-Null
+          curl.exe -fsSL -o lists/easylist.txt https://easylist.to/easylist/easylist.txt
+          curl.exe -fsSL -o lists/easyprivacy.txt https://easylist.to/easylist/easyprivacy.txt
+          curl.exe -fsSL -o lists/ruadlist.txt "https://easylist-downloads.adblockplus.org/advblock+cssfixes.txt"
+          $env:ATOM_LISTS = (Resolve-Path lists).Path
+          cargo test -p atom-core --release -- --ignored real_lists --nocapture
       - name: Сборка
         run: cargo build --release --workspace
       - name: Готовые exe

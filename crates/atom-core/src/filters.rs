@@ -168,3 +168,50 @@ mod thread_tests {
         check::<super::Blocker>();
     }
 }
+
+/// Замер на настоящих списках (запускает автосборка, списки качает она же):
+/// `ATOM_LISTS=папка cargo test -p atom-core --release -- --ignored real_lists --nocapture`.
+#[cfg(test)]
+mod real_lists {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore]
+    fn real_lists() {
+        let dir = std::env::var("ATOM_LISTS").expect("ATOM_LISTS");
+        let mut lists = Vec::new();
+        for (name, _) in LISTS {
+            let text = std::fs::read_to_string(std::path::Path::new(&dir).join(name)).expect(name);
+            println!("{name}: {} КБ, {} строк", text.len() / 1024, text.lines().count());
+            lists.push(text);
+        }
+        let t = Instant::now();
+        let b = Blocker::from_lists(lists);
+        println!("сборка движка: {} мс", t.elapsed().as_millis());
+        let bytes = b.to_bytes();
+        println!("engine.dat: {} КБ", bytes.len() / 1024);
+        let t = Instant::now();
+        let b = Blocker::from_bytes(&bytes).expect("загрузка");
+        println!("загрузка engine.dat: {} мс", t.elapsed().as_millis());
+        let urls = [
+            ("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "script", true),
+            ("https://www.google-analytics.com/analytics.js", "script", true),
+            ("https://mc.yandex.ru/metrika/tag.js", "script", true),
+            ("https://cdn.jsdelivr.net/npm/vue@3/dist/vue.global.js", "script", false),
+            ("https://news.com/static/app.css", "stylesheet", false),
+        ];
+        for (url, kind, expected) in urls {
+            let got = b.should_block(url, "https://news.com/", kind);
+            println!("{url}: {}", if got { "блок" } else { "пропуск" });
+            assert_eq!(got, expected, "{url}");
+        }
+        let t = Instant::now();
+        for i in 0..10_000 {
+            let _ = b.should_block(&format!("https://cdn{}.example.net/a/b{i}.js?x={i}", i % 50), "https://news.com/", "script");
+        }
+        println!("10 000 проверок: {} мс", t.elapsed().as_millis());
+        let (css, _, _) = b.page_css("https://www.youtube.com/");
+        println!("CSS для youtube.com: {} правил", css.lines().count());
+    }
+}
