@@ -101,6 +101,9 @@ fn main() {
                             report::mb(back.memory),
                             back.cpu_percent
                         );
+                        if back.cpu_percent >= 1.0 {
+                            println!("      в фоне больше всех: {}", back.top);
+                        }
                         runs.push(Run { browser: b.name.clone(), scenario: scenario.to_string(), front, back, processes });
                     }
                     Err(e) => println!("не получилось: {e}"),
@@ -241,17 +244,25 @@ mod platform {
 
     /// Все процессы, чьи предки — `root`.
     fn tree(root: u32) -> Vec<u32> {
+        tree_named(root).into_iter().map(|(pid, _)| pid).collect()
+    }
+
+    /// Процессы дерева с именами exe.
+    fn tree_named(root: u32) -> Vec<(u32, String)> {
         let mut parent: Vec<(u32, u32)> = Vec::new();
+        let mut names: HashMap<u32, String> = HashMap::new();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap.is_null() || snap as isize == -1 {
-                return vec![root];
+                return vec![(root, String::new())];
             }
             let mut e: PROCESSENTRY32W = std::mem::zeroed();
             e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
             if Process32FirstW(snap, &mut e) != 0 {
                 loop {
                     parent.push((e.th32ProcessID, e.th32ParentProcessID));
+                    let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+                    names.insert(e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile[..len]));
                     if Process32NextW(snap, &mut e) == 0 {
                         break;
                     }
@@ -274,7 +285,7 @@ mod platform {
                 break;
             }
         }
-        set.into_iter().collect()
+        set.into_iter().map(|pid| (pid, names.get(&pid).cloned().unwrap_or_default())).collect()
     }
 
     /// Память (частный рабочий набор) и процессорное время процесса (в 100-нс тиках).
@@ -316,11 +327,13 @@ mod platform {
         let mut first_pass = true;
         let mut memory: Vec<u64> = Vec::new();
         let mut processes = 0;
+        let mut names: HashMap<u32, String> = HashMap::new();
         while start.elapsed() < length {
-            let pids = tree(root);
+            let pids = tree_named(root);
             processes = processes.max(pids.len());
             let mut total = 0u64;
-            for pid in pids {
+            for (pid, name) in pids {
+                names.insert(pid, name);
                 if let Some((mem, cpu)) = measure(pid) {
                     total += mem;
                     // Процесс, появившийся посреди фазы, считаем с нуля: всё его время — в фазе.
@@ -334,10 +347,20 @@ mod platform {
         }
         let wall = start.elapsed().as_secs_f64();
         let used: u64 = cpu_last.iter().map(|(pid, last)| last.saturating_sub(*cpu_first.get(pid).unwrap_or(&0))).sum();
-        let cpu_percent = used as f64 / 1e7 / wall / cores() as f64 * 100.0;
+        let to_percent = |ticks: u64| ticks as f64 / 1e7 / wall / cores() as f64 * 100.0;
+        let cpu_percent = to_percent(used);
+        // Кто больше всех тратил процессор — для разбора неожиданных цифр.
+        let mut by_name: HashMap<String, u64> = HashMap::new();
+        for (pid, last) in &cpu_last {
+            let n = names.get(pid).cloned().unwrap_or_default();
+            *by_name.entry(n).or_default() += last.saturating_sub(*cpu_first.get(pid).unwrap_or(&0));
+        }
+        let mut top: Vec<(String, u64)> = by_name.into_iter().filter(|(_, t)| *t > 0).collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        let top = top.iter().take(3).map(|(n, t)| format!("{n} {:.1}%", to_percent(*t))).collect::<Vec<_>>().join(", ");
         let tail = &memory[memory.len().saturating_sub(5)..];
         let memory = if tail.is_empty() { 0 } else { tail.iter().sum::<u64>() / tail.len() as u64 };
-        (Phase { memory, cpu_percent }, processes)
+        (Phase { memory, cpu_percent, top }, processes)
     }
 
     /// Окна верхнего уровня, принадлежащие процессам дерева.

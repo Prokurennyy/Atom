@@ -1,12 +1,14 @@
 //! Итоги замеров: медианы, таблица в консоли, Markdown и CSV.
 
 /// Одна фаза замера.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Phase {
     /// Память всего дерева процессов, байты (среднее за последние 5 секунд фазы).
     pub memory: u64,
     /// Средняя загрузка процессора за фазу, % от всего процессора.
     pub cpu_percent: f64,
+    /// Три процесса, которые тратили больше всего процессора (имя и %).
+    pub top: String,
 }
 
 #[derive(Debug, Clone)]
@@ -68,10 +70,12 @@ pub fn summarize(runs: &[Run]) -> Vec<Row> {
                 front: Phase {
                     memory: median_u64(set.iter().map(|r| r.front.memory).collect()),
                     cpu_percent: median_f64(set.iter().map(|r| r.front.cpu_percent).collect()),
+                    top: String::new(),
                 },
                 back: Phase {
                     memory: median_u64(set.iter().map(|r| r.back.memory).collect()),
                     cpu_percent: median_f64(set.iter().map(|r| r.back.cpu_percent).collect()),
+                    top: String::new(),
                 },
                 processes: median_u64(set.iter().map(|r| r.processes as u64).collect()) as usize,
                 rounds: set.len(),
@@ -183,7 +187,7 @@ mod tests {
         let run = |b: &str, m: u64, c: f64| Run {
             browser: b.into(),
             scenario: "s".into(),
-            front: Phase { memory: m * 1024 * 1024, cpu_percent: c },
+            front: Phase { memory: m * 1024 * 1024, cpu_percent: c, top: String::new() },
             back: Phase::default(),
             processes: 5,
         };
