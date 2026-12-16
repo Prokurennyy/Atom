@@ -1567,6 +1567,7 @@ impl App {
     // ───────────────────────── загрузки ─────────────────────────
 
     fn on_download_started(&mut self, tab: u64, url: String, path: PathBuf) {
+        testhooks::log(&format!("download-started tab={tab} url={url} path={}", path.display()));
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1589,6 +1590,7 @@ impl App {
     }
 
     fn on_download_finished(&mut self, url: String, path: Option<PathBuf>, ok: bool) {
+        testhooks::log(&format!("download-finished ok={ok} url={url} path={:?}", path));
         if let Ok(mut d) = self.shared.downloads.lock() {
             if let Some(item) = d.iter_mut().rev().find(|i| i.url == url && i.state == "progress") {
                 item.state = if ok { "done" } else { "failed" };
@@ -1946,6 +1948,7 @@ fn navigation_allowed(id: u64, url: &str, shared: &Shared, net: &TabNet, proxy: 
     let http_ok = shared.http_ok.lock().map(|s| s.contains(&filters::host(url))).unwrap_or(true);
     let upgraded = net.upgraded.lock().ok().and_then(|u| u.clone());
     let (nav, mark_http) = navigation::decide(url, https, clean, http_ok, upgraded.as_deref());
+    testhooks::log(&format!("nav tab={id} url={url} -> {nav:?}"));
     if mark_http {
         // Сервер сам вернул сайт на HTTP: больше не повышаем, иначе вечный цикл (C2).
         if let Ok(mut set) = shared.http_ok.lock() {
@@ -2004,6 +2007,7 @@ fn should_block(id: u64, uri: &str, kind: &str, source: &str, shared: &Shared, n
     }
     let Some(blocker) = shared.blocker.read().ok().and_then(|b| b.clone()) else { return false };
     if blocker.should_block(uri, page, kind) {
+        testhooks::log(&format!("blocked tab={id} kind={kind} uri={uri}"));
         net.blocked.fetch_add(1, Ordering::Relaxed);
         let _ = proxy.send_event(UserEvent::Blocked(id));
         true

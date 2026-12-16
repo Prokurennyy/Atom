@@ -42,3 +42,15 @@ pub fn get() -> &'static Hooks {
         }
     })
 }
+
+/// Журнал событий для проверок на сервере: `test.log` в папке данных. В обычном Atom — ничего.
+pub fn log(line: &str) {
+    if !get().active {
+        return;
+    }
+    let Some(dir) = std::env::var_os("ATOM_DATA_DIR") else { return };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("test.log")) {
+        let _ = writeln!(f, "{line}");
+    }
+}
