@@ -305,7 +305,10 @@ mod imp {
                         };
                         let mut roots: Vec<u32> = Vec::new();
                         if kind == ProcKind::Renderer && walk > 0 {
-                            if let Ok(it) = ext.AssociatedFrameInfos().and_then(|f| f.GetIterator()) {
+                            // Коллекцию держим живой до конца перебора: итератор движка
+                            // не владеет ею, и после её освобождения он читает чужую память (K2).
+                            let frames = ext.AssociatedFrameInfos().ok();
+                            if let Some(it) = frames.as_ref().and_then(|f| f.GetIterator().ok()) {
                                 let mut has = BOOL::default();
                                 while it.HasCurrent(&mut has).is_ok() && has.as_bool() {
                                     let frame = it.GetCurrent().ok();
