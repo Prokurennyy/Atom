@@ -143,7 +143,9 @@ try {
       if ($g -and $g.Length -ne 2000000) { $miss += "guarded.bin целиком (размер $($g.Length))" }
       foreach ($f in 'file.bin', 'atom-bench-windows-x64.exe') {
         $z = Get-Content -ErrorAction SilentlyContinue -Stream Zone.Identifier (Join-Path $dl $f)
-        "[download] метка Windows для ${f}: $(if ($z) { $z -join ' | ' } else { 'НЕТ' })"
+        $line = "метка Windows для ${f}: $(if ($z) { ($z | Where-Object { $_ -notmatch 'Url=' }) -join ' | ' } else { 'НЕТ' })"
+        "[download] $line"
+        Write-Host "::notice title=download::$line"
       }
       Get-ChildItem $dl -ErrorAction SilentlyContinue | ForEach-Object { "[download] в папке: $($_.Name) $($_.Length)" }
       Get-Content -ErrorAction SilentlyContinue (Join-Path $Out 'server.log') | Select-String 'guarded' | ForEach-Object { "[download] сервер: $_" }
