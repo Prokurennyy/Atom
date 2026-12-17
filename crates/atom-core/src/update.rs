@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn semver_order() {
         let order = [
-            "0.1.0-alpha.2", "0.1.0-alpha.3", "0.1.0-alpha.10", "0.1.0-beta.1", "0.1.0-rc.1", "0.1.0", "0.1.1", "0.2.0", "1.0.0",
+            "0.1.0-alpha.2", "0.1.0-alpha.3", "0.1.0-alpha.10", "0.1.0-alpha.12", "0.1.0-alpha.12.1", "0.1.0-alpha.13", "0.1.0-beta.1", "0.1.0-rc.1", "0.1.0", "0.1.1", "0.2.0", "1.0.0",
         ];
         for pair in order.windows(2) {
             assert!(v(pair[0]) < v(pair[1]), "{} < {}", pair[0], pair[1]);
