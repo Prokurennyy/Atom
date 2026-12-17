@@ -231,6 +231,60 @@ try {
       if ($fail) { throw "[guard] $($fail -join '; ')" }
       Write-Host "::notice title=guard::все проверки защиты загрузок пройдены"
     }
+    'shots' {
+      # Снимки для поста: окно 1600x900, русский интерфейс.
+      Add-Type -AssemblyName System.Drawing
+      Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class Win {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+}
+'@
+      $shots = Join-Path (Get-Location) 'shots'
+      New-Item -ItemType Directory -Force $shots | Out-Null
+      "[shots] экран: $([Win]::GetSystemMetrics(0))x$([Win]::GetSystemMetrics(1))"
+      function Shot($p, $name) {
+        $h = $p.MainWindowHandle
+        [Win]::SetForegroundWindow($h) | Out-Null
+        Start-Sleep -Milliseconds 400
+        $r = New-Object Win+RECT; [Win]::GetWindowRect($h, [ref]$r) | Out-Null
+        $w = $r.R - $r.L; $hh = $r.B - $r.T
+        $bmp = New-Object Drawing.Bitmap $w, $hh
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+        $bmp.Save((Join-Path $shots "$name.png"), [Drawing.Imaging.ImageFormat]::Png)
+        "[shots] снимок $name.png: ${w}x${hh}"
+      }
+      function Place($p) {
+        for ($i = 0; $i -lt 20 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 300; $p.Refresh() }
+        $sw = [Win]::GetSystemMetrics(0); $sh = [Win]::GetSystemMetrics(1)
+        $w = [Math]::Min(1600, $sw); $hh = [Math]::Min(900, $sh - 40)
+        [Win]::MoveWindow($p.MainWindowHandle, 0, 0, $w, $hh, $true) | Out-Null
+      }
+      $dl = Join-Path $env:USERPROFILE 'Downloads'
+      Remove-Item -ErrorAction SilentlyContinue (Join-Path $dl '*')
+      $site = 'https://github.com/Prokurennyy/Atom'
+
+      # 1. Окно подтверждения программы поверх сайта.
+      $prof = New-Profile 'shot1' ',"language":"ru","ask_save_path":false'
+      $p = Start-Atom $prof '' @('http://127.0.0.1:8123/shot1.html', $site)
+      Place $p
+      Start-Sleep 14
+      Shot $p 'confirm'
+      $p.Kill(); Start-Sleep 2
+
+      # 2. Панель загрузок с ходом загрузки.
+      $prof = New-Profile 'shot2' ',"language":"ru","ask_save_path":false'
+      $p = Start-Atom $prof '' @('http://127.0.0.1:8123/shot2.html', $site)
+      Place $p
+      Start-Sleep 22
+      Shot $p 'downloads'
+      $p.Kill(); Start-Sleep 2
+    }
     default { throw "Неизвестный режим $Mode" }
   }
 } catch {

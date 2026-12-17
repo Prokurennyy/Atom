@@ -28,6 +28,23 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 time.sleep(0.2)
             sys.stderr.write('guarded.bin sent fully\n')
             return
+        if self.path.startswith('/slow.zip'):
+            # Медленная загрузка ~40 МБ за ~40 с — для снимка панели загрузок с ходом.
+            import time
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/zip')
+            self.send_header('Content-Disposition', 'attachment; filename="atom-wallpapers.zip"')
+            self.send_header('Content-Length', str(40_000_000))
+            self.end_headers()
+            chunk = os.urandom(500_000)
+            try:
+                for _ in range(80):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    time.sleep(0.5)
+            except OSError:
+                pass
+            return
         super().do_GET()
 
 http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), functools.partial(Handler, directory=ROOT)).serve_forever()
