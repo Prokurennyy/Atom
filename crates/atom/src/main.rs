@@ -81,7 +81,8 @@ enum UserEvent {
     PageLoaded(u64),
     Title(u64, String),
     /// Сайт хочет открыть новое окно — открываем вкладку.
-    OpenTab(String),
+    /// Ссылка «в новой вкладке»: адрес и откуда пришли (Referer).
+    OpenTab(String, Option<String>),
     DownloadStarted(u64, String, PathBuf),
     DownloadFinished(String, Option<PathBuf>, bool),
     UpdateChecked(Option<u64>, Option<updater::Found>, bool),
@@ -205,6 +206,8 @@ struct App {
     popup: Option<(PopupKind, WebView)>,
     next_mem_poll: Instant,
     next_download_id: u64,
+    /// Referer для первой загрузки вкладки, которую сейчас создаёт `new_tab`.
+    next_referrer: Option<String>,
     last_window: Option<SavedWindow>,
     /// Скрипт включённых модулей для страниц (пустой — модулей нет).
     module_js: String,
@@ -337,6 +340,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         popup: None,
         next_mem_poll: Instant::now() + Duration::from_secs(2),
         next_download_id: 1,
+        next_referrer: None,
         last_window: saved,
         module_js: String::new(),
         shield_at: None,
@@ -435,10 +439,12 @@ impl App {
             UserEvent::Message { from, trusted, text } => self.on_message(from, trusted, &text),
             UserEvent::PageLoaded(id) => self.on_page_changed(id),
             UserEvent::Title(id, title) => self.on_title(id, title),
-            UserEvent::OpenTab(url) => {
+            UserEvent::OpenTab(url, referrer) => {
                 // Только обычные сайты: никаких javascript:, file: и прочего из чужих окон.
                 if url.starts_with("https://") || url.starts_with("http://") {
+                    self.next_referrer = referrer;
                     self.new_tab(&url, true, true);
+                    self.next_referrer = None;
                 }
             }
             UserEvent::DownloadStarted(tab, url, path) => self.on_download_started(tab, url, path),
@@ -816,6 +822,7 @@ impl App {
         let p = self.proxy.clone();
         let (p_load, p_title, p_open, p_dl, p_done, p_nav) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
         let (nav_shared, nav_net) = (self.shared.clone(), net.clone());
+        let open_net = net.clone();
         let view = windows_options(WebViewBuilder::new_with_web_context(&mut self.context), &args, site_theme(s.dark_mode()))
             .with_bounds(content_bounds(w, h))
             .with_visible(visible)
@@ -837,7 +844,12 @@ impl App {
                 let _ = p_title.send_event(UserEvent::Title(id, title));
             })
             .with_new_window_req_handler(move |url, _| {
-                let _ = p_open.send_event(UserEvent::OpenTab(url));
+                // Сайт должен знать, откуда переход: файловые сайты без Referer
+                // отправляют на главную вместо загрузки.
+                let from = open_net.main_url.lock().map(|m| m.clone()).unwrap_or_default();
+                let referrer = if from.starts_with(pages::ORIGIN) { None } else { navigation::referrer(&from, &url) };
+                testhooks::log(&format!("new-window tab={id} url={url} referrer={referrer:?}"));
+                let _ = p_open.send_event(UserEvent::OpenTab(url, referrer));
                 NewWindowResponse::Deny
             })
             .with_download_started_handler(move |url, path| {
@@ -882,7 +894,16 @@ impl App {
         if !disabled("script") {
             engine::set_document_script(&view, &self.module_js, &slot);
         }
-        let _ = view.load_url(url);
+        match self.next_referrer.take().and_then(|r| wry::http::HeaderValue::from_str(&r).ok()) {
+            Some(r) => {
+                let mut headers = wry::http::HeaderMap::new();
+                headers.insert(wry::http::header::REFERER, r);
+                let _ = view.load_url_with_headers(url, headers);
+            }
+            None => {
+                let _ = view.load_url(url);
+            }
+        }
         Some((view, slot))
     }
 

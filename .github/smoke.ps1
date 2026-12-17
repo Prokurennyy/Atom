@@ -21,7 +21,7 @@ foreach ($name in 'atom.exe', 'msedgewebview2.exe') {
 }
 
 # Локальный сайт для проверок (http://127.0.0.1:8123/…).
-$web = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', '.github/test' -PassThru -WindowStyle Hidden
+$web = Start-Process python -ArgumentList '.github/test-server.py', '8123' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'server.log')
 Start-Sleep 2
 $page = 'http://127.0.0.1:8123/page.html'
 
@@ -129,17 +129,18 @@ try {
       $dl = Join-Path $env:USERPROFILE 'Downloads'
       Remove-Item -ErrorAction SilentlyContinue (Join-Path $dl '*')
       $gh = 'https://github.com/Prokurennyy/Atom/releases/download/v0.1.0-alpha.11/atom-bench-windows-x64.exe'
-      $p = Start-Atom $prof 'download' @('http://127.0.0.1:8123/file.bin', 'http://127.0.0.1:8123/dl.html', 'http://127.0.0.1:8123/blob.html', 'http://127.0.0.1:8123/data.html', $gh, 'http://ipv4.download.thinkbroadband.com/5MB.zip')
+      $p = Start-Atom $prof 'download' @('http://127.0.0.1:8123/file.bin', 'http://127.0.0.1:8123/dl.html', 'http://127.0.0.1:8123/blob.html', 'http://127.0.0.1:8123/data.html', 'http://127.0.0.1:8123/newtab.html', $gh, 'http://ipv4.download.thinkbroadband.com/5MB.zip')
       Watch $p 40 'download'
       $p.CloseMainWindow() | Out-Null; Start-Sleep 3; if (-not $p.HasExited) { $p.Kill() }
       $log = Join-Path $prof 'test.log'
       if (Test-Path $log) { Get-Content $log | ForEach-Object { "[download] log: $_" } } else { "[download] test.log нет" }
       Copy-Item -ErrorAction SilentlyContinue $log $Out
       $miss = @()
-      foreach ($f in 'file.bin', 'file2.bin', 'file3.bin', 'file4.bin', 'file5.txt', 'atom-bench-windows-x64.exe', '5MB.zip') {
+      foreach ($f in 'file.bin', 'file2.bin', 'file3.bin', 'file4.bin', 'file5.txt', 'guarded.bin', 'atom-bench-windows-x64.exe', '5MB.zip') {
         if (Test-Path (Join-Path $dl $f)) { "[download] скачан: $f" } else { $miss += $f }
       }
       Get-ChildItem $dl -ErrorAction SilentlyContinue | ForEach-Object { "[download] в папке: $($_.Name) $($_.Length)" }
+      Get-Content -ErrorAction SilentlyContinue (Join-Path $Out 'server.log') | Select-String 'guarded' | ForEach-Object { "[download] сервер: $_" }
       if ($miss) { throw "[download] не скачались: $($miss -join ', ')" }
     }
     default { throw "Неизвестный режим $Mode" }
