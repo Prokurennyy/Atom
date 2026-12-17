@@ -43,32 +43,6 @@ pub fn decide(url: &str, https_on: bool, clean_on: bool, http_ok: bool, just_upg
     (Nav::Allow, mark_http)
 }
 
-/// Адрес, откуда пришёл переход (заголовок Referer), по правилу браузеров
-/// `strict-origin-when-cross-origin`: тот же сайт — полный адрес без #якоря,
-/// другой сайт — только `схема://хост/`, с HTTPS на HTTP — ничего.
-/// Нужен для ссылок «в новой вкладке»: файловые сайты без него не отдают загрузку.
-pub fn referrer(from: &str, to: &str) -> Option<String> {
-    fn origin(url: &str) -> Option<&str> {
-        let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let host = &rest[..end];
-        if host.is_empty() || host.contains('@') {
-            return None;
-        }
-        Some(&url[..url.len() - rest.len() + end])
-    }
-    let from_origin = origin(from)?;
-    let to_origin = origin(to)?;
-    if from.starts_with("https://") && to.starts_with("http://") {
-        return None;
-    }
-    if from_origin.eq_ignore_ascii_case(to_origin) {
-        Some(from.split('#').next().unwrap_or(from).to_string())
-    } else {
-        Some(format!("{from_origin}/"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,15 +71,5 @@ mod tests {
         assert_eq!(decide("http://127.0.0.1:8123/", true, true, false, None), (Nav::Allow, false));
         // Откат с меткой и чисткой: сначала очистка, сайт уже помечен.
         assert_eq!(decide("http://old.site/?fbclid=1", true, true, false, Some("http://old.site/")), (Nav::Clean("http://old.site/".into()), true));
-    }
-
-    #[test]
-    fn referrer_rules() {
-        let page = "https://kichkas.biz/progi/286-x.html#c";
-        assert_eq!(referrer(page, "https://kichkas.biz/index.php?do=download&id=1").as_deref(), Some("https://kichkas.biz/progi/286-x.html"));
-        assert_eq!(referrer(page, "https://files.example.com/a.zip").as_deref(), Some("https://kichkas.biz/"));
-        assert_eq!(referrer(page, "http://kichkas.biz/a.zip"), None);
-        assert_eq!(referrer("http://a.com/x", "https://a.com/y").as_deref(), Some("http://a.com/"));
-        assert_eq!(referrer("about:blank", "https://a.com/"), None);
     }
 }

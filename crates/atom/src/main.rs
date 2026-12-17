@@ -37,8 +37,10 @@ use atom_core::{
 };
 use pages::{Download, Shared};
 use std::{
-    collections::HashSet,
+    cell::RefCell,
+    collections::{HashSet, VecDeque},
     path::PathBuf,
+    rc::Rc,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc, Mutex, RwLock,
@@ -53,7 +55,7 @@ use tao::{
 };
 use wry::{
     dpi::{LogicalPosition, LogicalSize as ViewSize},
-    NewWindowResponse, PageLoadEvent, Rect, Theme, WebContext, WebView, WebViewBuilder,
+    PageLoadEvent, Rect, Theme, WebContext, WebView, WebViewBuilder,
 };
 
 /// Отладка: `ATOM_DISABLE=blocker,script,navdone,eff` выключает части, чтобы найти виновника сбоя.
@@ -81,8 +83,8 @@ enum UserEvent {
     PageLoaded(u64),
     Title(u64, String),
     /// Сайт хочет открыть новое окно — открываем вкладку.
-    /// Ссылка «в новой вкладке»: адрес и откуда пришли (Referer).
-    OpenTab(String, Option<String>),
+    /// Сайт просит новое окно; сам запрос ждёт в `App::popups`.
+    Popup,
     DownloadStarted(u64, String, PathBuf),
     DownloadFinished(String, Option<PathBuf>, bool),
     UpdateChecked(Option<u64>, Option<updater::Found>, bool),
@@ -206,8 +208,10 @@ struct App {
     popup: Option<(PopupKind, WebView)>,
     next_mem_poll: Instant,
     next_download_id: u64,
-    /// Referer для первой загрузки вкладки, которую сейчас создаёт `new_tab`.
-    next_referrer: Option<String>,
+    /// Запросы сайтов на новое окно, ждущие вкладку (по порядку).
+    popups: Rc<RefCell<VecDeque<engine::Popup>>>,
+    /// `new_tab` создаёт панель для окна сайта: адрес откроет сам движок.
+    building_popup: bool,
     last_window: Option<SavedWindow>,
     /// Скрипт включённых модулей для страниц (пустой — модулей нет).
     module_js: String,
@@ -340,7 +344,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         popup: None,
         next_mem_poll: Instant::now() + Duration::from_secs(2),
         next_download_id: 1,
-        next_referrer: None,
+        popups: Rc::default(),
+        building_popup: false,
         last_window: saved,
         module_js: String::new(),
         shield_at: None,
@@ -439,14 +444,7 @@ impl App {
             UserEvent::Message { from, trusted, text } => self.on_message(from, trusted, &text),
             UserEvent::PageLoaded(id) => self.on_page_changed(id),
             UserEvent::Title(id, title) => self.on_title(id, title),
-            UserEvent::OpenTab(url, referrer) => {
-                // Только обычные сайты: никаких javascript:, file: и прочего из чужих окон.
-                if url.starts_with("https://") || url.starts_with("http://") {
-                    self.next_referrer = referrer;
-                    self.new_tab(&url, true, true);
-                    self.next_referrer = None;
-                }
-            }
+            UserEvent::Popup => self.on_popup(),
             UserEvent::DownloadStarted(tab, url, path) => self.on_download_started(tab, url, path),
             UserEvent::Key(_, key) => self.on_key(&key.name()),
             UserEvent::DownloadFinished(url, path, ok) => self.on_download_finished(url, path, ok),
@@ -820,9 +818,8 @@ impl App {
         let args = pages::STARTED_ARGS.get().cloned().unwrap_or_default();
         let (shared, token) = (self.shared.clone(), self.token.clone());
         let p = self.proxy.clone();
-        let (p_load, p_title, p_open, p_dl, p_done, p_nav) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
+        let (p_load, p_title, p_dl, p_done, p_nav) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
         let (nav_shared, nav_net) = (self.shared.clone(), net.clone());
-        let open_net = net.clone();
         let view = windows_options(WebViewBuilder::new_with_web_context(&mut self.context), &args, site_theme(s.dark_mode()))
             .with_bounds(content_bounds(w, h))
             .with_visible(visible)
@@ -842,15 +839,6 @@ impl App {
             })
             .with_document_title_changed_handler(move |title| {
                 let _ = p_title.send_event(UserEvent::Title(id, title));
-            })
-            .with_new_window_req_handler(move |url, _| {
-                // Сайт должен знать, откуда переход: файловые сайты без Referer
-                // отправляют на главную вместо загрузки.
-                let from = open_net.main_url.lock().map(|m| m.clone()).unwrap_or_default();
-                let referrer = if from.starts_with(pages::ORIGIN) { None } else { navigation::referrer(&from, &url) };
-                testhooks::log(&format!("new-window tab={id} url={url} referrer={referrer:?}"));
-                let _ = p_open.send_event(UserEvent::OpenTab(url, referrer));
-                NewWindowResponse::Deny
             })
             .with_download_started_handler(move |url, path| {
                 let _ = p_dl.send_event(UserEvent::DownloadStarted(id, url, path.clone()));
@@ -894,17 +882,34 @@ impl App {
         if !disabled("script") {
             engine::set_document_script(&view, &self.module_js, &slot);
         }
-        match self.next_referrer.take().and_then(|r| wry::http::HeaderValue::from_str(&r).ok()) {
-            Some(r) => {
-                let mut headers = wry::http::HeaderMap::new();
-                headers.insert(wry::http::header::REFERER, r);
-                let _ = view.load_url_with_headers(url, headers);
-            }
-            None => {
-                let _ = view.load_url(url);
-            }
+        // Ссылки «в новой вкладке» открываются в этой панели как окно сайта (Referer,
+        // связь с открывшей страницей, формы — как в Chrome).
+        let (popups, p_popup) = (self.popups.clone(), self.proxy.clone());
+        engine::on_new_window(&view, move |popup| {
+            popups.borrow_mut().push_back(popup);
+            let _ = p_popup.send_event(UserEvent::Popup);
+        });
+        if !self.building_popup {
+            let _ = view.load_url(url);
         }
         Some((view, slot))
+    }
+
+    /// Сайт просит новое окно: обычный сайт — новая вкладка рядом, адрес открывает движок;
+    /// javascript:, file: и прочее — отказ.
+    fn on_popup(&mut self) {
+        let Some(popup) = self.popups.borrow_mut().pop_front() else { return };
+        let url = popup.url.clone();
+        testhooks::log(&format!("popup url={url}"));
+        if !(url.starts_with("https://") || url.starts_with("http://") || url == "about:blank") {
+            engine::finish_popup(popup, None);
+            return;
+        }
+        self.building_popup = true;
+        let id = self.new_tab(&url, true, true);
+        self.building_popup = false;
+        let view = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.view.as_ref());
+        engine::finish_popup(popup, view);
     }
 
     /// Новая вкладка. `after_active` — открыть рядом с текущей (ссылки), иначе в конце.

@@ -7,7 +7,8 @@
 //! - пароли, автозаполнение и очистка данных профиля;
 //! - перехват запросов для блокировки рекламы;
 //! - скрипт модулей, который можно заменить на лету;
-//! - итог навигации (для отката «всегда HTTPS»).
+//! - итог навигации (для отката «всегда HTTPS»);
+//! - ссылки «в новой вкладке» открываются во вкладке Atom как настоящее окно сайта.
 
 use std::{cell::RefCell, rc::Rc};
 use wry::WebView;
@@ -47,7 +48,7 @@ mod imp {
     use crate::memory;
     use webview2_com::{
         take_pwstr, AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler, ClearBrowsingDataCompletedHandler,
-        GetProcessExtendedInfosCompletedHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+        GetProcessExtendedInfosCompletedHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
         TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
     };
     use windows::Win32::System::Com::IStream;
@@ -178,6 +179,44 @@ mod imp {
     }
 
     /// Сообщает об окончании каждой навигации главного кадра: успех и «отменена ли».
+    /// Запрос сайта открыть новое окно (ссылка target=_blank, window.open). Движок ждёт
+    /// ответа, пока Atom не создаст вкладку: `finish_popup` отдаёт ему её панель, и переход
+    /// идёт как в Chrome — с Referer, связью с открывшей страницей и данными формы.
+    pub struct Popup {
+        args: ICoreWebView2NewWindowRequestedEventArgs,
+        deferral: ICoreWebView2Deferral,
+        pub url: String,
+    }
+
+    pub fn on_new_window(view: &WebView, f: impl Fn(Popup) + 'static) {
+        let handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let url = take_pwstr(uri);
+                let deferral = args.GetDeferral()?;
+                f(Popup { args, deferral, url });
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = view.webview().add_NewWindowRequested(&handler, &mut token);
+        }
+    }
+
+    /// Ответ на запрос окна: `Some` — переход откроется в этой (ещё пустой) панели, `None` — отказ.
+    pub fn finish_popup(popup: Popup, into: Option<&WebView>) {
+        unsafe {
+            let _ = popup.args.SetHandled(true);
+            if let Some(view) = into {
+                let _ = popup.args.SetNewWindow(&view.webview());
+            }
+            let _ = popup.deferral.Complete();
+        }
+    }
+
     pub fn on_navigation_completed(view: &WebView, done: impl Fn(bool, bool) + 'static) {
         let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
             if let Some(args) = args {
@@ -383,6 +422,11 @@ mod imp {
     pub fn on_accelerator(_: &WebView, _: impl Fn(u32, bool, bool, bool, bool) -> bool + 'static) {}
     pub fn set_blocking(_: &WebView, _: bool) {}
     pub fn on_navigation_completed(_: &WebView, _: impl Fn(bool, bool) + 'static) {}
+    pub struct Popup {
+        pub url: String,
+    }
+    pub fn on_new_window(_: &WebView, _: impl Fn(Popup) + 'static) {}
+    pub fn finish_popup(_: Popup, _: Option<&WebView>) {}
     pub fn freeze(_: &WebView, _: bool) {}
     pub fn playing_audio(_: &WebView) -> bool {
         false
