@@ -242,8 +242,32 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+  public struct DEVMODE {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+    public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra; public int dmFields;
+    public int dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+    public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+    public short dmLogPixels; public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+    public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+  }
+  [DllImport("user32.dll")] public static extern bool EnumDisplaySettings(string d, int m, ref DEVMODE dm);
+  [DllImport("user32.dll")] public static extern int ChangeDisplaySettings(ref DEVMODE dm, int f);
+  public static int SetRes(int w, int h) {
+    var dm = new DEVMODE(); dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+    EnumDisplaySettings(null, -1, ref dm);
+    dm.dmPelsWidth = w; dm.dmPelsHeight = h; dm.dmFields = 0x80000 | 0x100000;
+    return ChangeDisplaySettings(ref dm, 0);
+  }
 }
 '@
+      $res = [Win]::SetRes(1920, 1080)
+      "[shots] смена разрешения: код $res"
+      Start-Sleep 2
+      # Тестовый сайт под понятным именем вместо 127.0.0.1.
+      Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`n127.0.0.1 files.example.com"
+      $base = 'http://files.example.com:8123'
       $shots = Join-Path (Get-Location) 'shots'
       New-Item -ItemType Directory -Force $shots | Out-Null
       "[shots] экран: $([Win]::GetSystemMetrics(0))x$([Win]::GetSystemMetrics(1))"
@@ -271,7 +295,7 @@ public static class Win {
 
       # 1. Окно подтверждения программы поверх сайта.
       $prof = New-Profile 'shot1' ',"language":"ru","ask_save_path":false'
-      $p = Start-Atom $prof '' @('http://127.0.0.1:8123/shot1.html', $site)
+      $p = Start-Atom $prof '' @($site, "$base/shot1.html")
       Place $p
       Start-Sleep 14
       Shot $p 'confirm'
@@ -279,7 +303,7 @@ public static class Win {
 
       # 2. Панель загрузок с ходом загрузки.
       $prof = New-Profile 'shot2' ',"language":"ru","ask_save_path":false'
-      $p = Start-Atom $prof '' @('http://127.0.0.1:8123/shot2.html', $site)
+      $p = Start-Atom $prof '' @($site, "$base/shot2.html")
       Place $p
       Start-Sleep 22
       Shot $p 'downloads'
