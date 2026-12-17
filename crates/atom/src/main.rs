@@ -99,7 +99,7 @@ enum UserEvent {
     /// Загрузка движка блокировки закончилась (готов или не удалось).
     Filters(modules::FilterEvent),
     /// Горячая клавиша вкладок, пойманная движком на вкладке.
-    Key(u64, Key),
+    Key(#[allow(dead_code)] u64, Key),
     /// Windows сообщила, что памяти мало.
     LowMemory,
     /// Шаг проверочного режима (только в CI, см. `testhooks.rs`), раз в 100 мс.
@@ -151,6 +151,8 @@ struct Tab {
     dirty_seq: Option<u32>,
     /// Когда вкладка последний раз играла звук.
     last_audio: Option<Instant>,
+    /// Вкладка открыта сайтом как окно и ещё не показала ни одной страницы.
+    popup_blank: bool,
 }
 
 impl Tab {
@@ -177,6 +179,7 @@ impl Tab {
             cls_seq: u32::MAX,
             dirty_seq: None,
             last_audio: None,
+            popup_blank: false,
         }
     }
 }
@@ -908,8 +911,13 @@ impl App {
         self.building_popup = true;
         let id = self.new_tab(&url, true, true);
         self.building_popup = false;
-        let view = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.view.as_ref());
-        engine::finish_popup(popup, view);
+        let tab = self.tabs.iter_mut().find(|t| t.id == id);
+        if let Some(t) = tab {
+            t.popup_blank = true;
+            engine::finish_popup(popup, t.view.as_ref());
+        } else {
+            engine::finish_popup(popup, None);
+        }
     }
 
     /// Новая вкладка. `after_active` — открыть рядом с текущей (ссылки), иначе в конце.
@@ -1133,6 +1141,9 @@ impl App {
         let Some(idx) = self.index(id) else { return };
         let Some(url) = self.tabs[idx].view.as_ref().and_then(|v| v.url().ok()) else { return };
         let tab = &mut self.tabs[idx];
+        if !url.is_empty() && url != "about:blank" {
+            tab.popup_blank = false;
+        }
         tab.url = url.clone();
         if !pages::is_internal(&url) && tab.history_url != url {
             let title = if tab.title_url == url { tab.title.clone() } else { String::new() };
@@ -1594,6 +1605,18 @@ impl App {
 
     fn on_download_started(&mut self, tab: u64, url: String, path: PathBuf) {
         testhooks::log(&format!("download-started tab={tab} url={url} path={}", path.display()));
+        // Окно сайта, которое сразу стало загрузкой, — пустая вкладка: закрываем, как Chrome.
+        // Загрузка продолжается: она принадлежит движку, а не вкладке.
+        let blank = self.tabs.iter().find(|t| t.id == tab).is_some_and(|t| {
+            t.popup_blank && t.view.as_ref().is_none_or(|v| v.url().map(|u| u.is_empty() || u == "about:blank").unwrap_or(true))
+        });
+        if blank {
+            testhooks::log(&format!("close-blank tab={tab}"));
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                t.url.clear(); // не попадёт в «Вернуть закрытую вкладку»
+            }
+            self.close_tab(tab);
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

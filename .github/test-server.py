@@ -18,11 +18,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'application/octet-stream')
             self.send_header('Content-Disposition', 'attachment; filename="guarded.bin"')
-            with open(os.path.join(ROOT, 'file.bin'), 'rb') as f:
-                data = f.read()
+            import time
+            data = os.urandom(2_000_000)
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            for i in range(0, len(data), 100_000):  # медленно: ~4 с, вкладка закроется раньше
+                self.wfile.write(data[i:i + 100_000])
+                self.wfile.flush()
+                time.sleep(0.2)
+            sys.stderr.write('guarded.bin sent fully\n')
             return
         super().do_GET()
 

@@ -139,6 +139,8 @@ try {
       foreach ($f in 'file.bin', 'file2.bin', 'file3.bin', 'file4.bin', 'file5.txt', 'guarded.bin', 'atom-bench-windows-x64.exe', '5MB.zip') {
         if (Test-Path (Join-Path $dl $f)) { "[download] скачан: $f" } else { $miss += $f }
       }
+      $g = Get-Item -ErrorAction SilentlyContinue (Join-Path $dl 'guarded.bin')
+      if ($g -and $g.Length -ne 2000000) { $miss += "guarded.bin целиком (размер $($g.Length))" }
       Get-ChildItem $dl -ErrorAction SilentlyContinue | ForEach-Object { "[download] в папке: $($_.Name) $($_.Length)" }
       Get-Content -ErrorAction SilentlyContinue (Join-Path $Out 'server.log') | Select-String 'guarded' | ForEach-Object { "[download] сервер: $_" }
       if ($miss) { throw "[download] не скачались: $($miss -join ', ')" }
