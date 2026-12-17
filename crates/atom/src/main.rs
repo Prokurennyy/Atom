@@ -17,6 +17,7 @@ mod fatal;
 mod memory;
 mod modules;
 mod pages;
+mod savedlg;
 mod power;
 mod testhooks;
 mod updater;
@@ -38,7 +39,7 @@ use atom_core::{
 use pages::{Download, Shared};
 use std::{
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -85,8 +86,12 @@ enum UserEvent {
     /// Сайт хочет открыть новое окно — открываем вкладку.
     /// Сайт просит новое окно; сам запрос ждёт в `App::popups`.
     Popup,
-    DownloadStarted(u64, String, PathBuf),
-    DownloadFinished(String, Option<PathBuf>, bool),
+    /// Сайт начинает загрузку; сам запрос ждёт в `App::download_asks`.
+    DownloadAsk,
+    /// Ход загрузки: id, скачано, всего.
+    DownloadProgress(u64, u64, Option<u64>),
+    /// Загрузка закончилась: id, успех, итоговый путь.
+    DownloadFinished(u64, bool, Option<PathBuf>),
     UpdateChecked(Option<u64>, Option<updater::Found>, bool),
     /// Память страниц по главным кадрам и память остальных процессов движка.
     MemoryDetail(Vec<(u32, u64)>, u64),
@@ -190,6 +195,10 @@ enum PopupKind {
     Menu,
     /// Подсказки адресной строки.
     Suggest,
+    /// Подтверждение перед сохранением программы.
+    Confirm,
+    /// Панель загрузок (открывается сама на каждую загрузку).
+    Downloads,
 }
 
 struct App {
@@ -211,6 +220,14 @@ struct App {
     popup: Option<(PopupKind, WebView)>,
     next_mem_poll: Instant,
     next_download_id: u64,
+    /// Загрузки, которые начал сайт: ждут решения (подтверждение, «Сохранить как»).
+    download_asks: Rc<RefCell<VecDeque<(u64, engine::DownloadAsk)>>>,
+    /// Загрузка, по которой сейчас открыто окно подтверждения.
+    confirming: Option<(u64, engine::DownloadAsk)>,
+    /// Принятые загрузки, которые ещё идут: их можно отменить.
+    download_ops: HashMap<u64, engine::DownloadHandle>,
+    /// Проверочный режим: когда ответить в окне подтверждения.
+    test_confirm_at: Option<Instant>,
     /// Запросы сайтов на новое окно, ждущие вкладку (по порядку).
     popups: Rc<RefCell<VecDeque<engine::Popup>>>,
     /// Панели окон сайтов, ставших загрузкой: вкладки уже нет, панель живёт до конца загрузки.
@@ -350,6 +367,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         next_mem_poll: Instant::now() + Duration::from_secs(2),
         next_download_id: 1,
         popups: Rc::default(),
+        download_asks: Rc::default(),
+        confirming: None,
+        download_ops: HashMap::new(),
+        test_confirm_at: None,
         building_popup: false,
         parked: Vec::new(),
         last_window: saved,
@@ -451,9 +472,10 @@ impl App {
             UserEvent::PageLoaded(id) => self.on_page_changed(id),
             UserEvent::Title(id, title) => self.on_title(id, title),
             UserEvent::Popup => self.on_popup(),
-            UserEvent::DownloadStarted(tab, url, path) => self.on_download_started(tab, url, path),
+            UserEvent::DownloadAsk => self.next_download_ask(),
+            UserEvent::DownloadProgress(id, got, total) => self.on_download_progress(id, got, total),
             UserEvent::Key(_, key) => self.on_key(&key.name()),
-            UserEvent::DownloadFinished(url, path, ok) => self.on_download_finished(url, path, ok),
+            UserEvent::DownloadFinished(id, ok, path) => self.on_download_finished(id, ok, path),
             UserEvent::UpdateChecked(checked, found, manual) => self.on_update_checked(checked, found, manual),
             UserEvent::MemoryDetail(frames, other) => self.on_memory_detail(frames, other),
             UserEvent::Blocked(id) => {
@@ -496,6 +518,10 @@ impl App {
     /// Проверочные режимы CI (`testhooks.rs`). В обычном Atom не вызывается.
     fn on_test_tick(&mut self, n: u32) {
         let hooks = testhooks::get();
+        if self.test_confirm_at.is_some_and(|t| Instant::now() >= t) {
+            self.test_confirm_at = None;
+            self.on_confirm(hooks.confirm == Some(true));
+        }
         if hooks.crash_at_start && n == 10 {
             std::process::abort();
         }
@@ -662,7 +688,11 @@ impl App {
             "mem_ready" => self.poll_memory(),
             "open_history" => self.open_internal(pages::HISTORY_URL),
             "open_bookmarks" => self.open_internal(pages::BOOKMARKS_URL),
-            "open_downloads" | "downloads" => self.open_internal(pages::DOWNLOADS_URL),
+            "open_downloads" => {
+                self.close_popup();
+                self.open_internal(pages::DOWNLOADS_URL);
+            }
+            "downloads" => self.toggle_popup(PopupKind::Downloads),
             "settings" => self.open_internal(pages::SETTINGS_URL),
             "set" => self.set_option(arg),
             "engine" => {
@@ -693,6 +723,13 @@ impl App {
             }
             "clear_passwords" => engine::clear(&self.bar, engine::Clear::Passwords),
             "download_open" | "download_show" => self.open_download(id_arg, cmd == "download_show"),
+            "dl_cancel" => {
+                if let Some(op) = self.download_ops.get(&id_arg) {
+                    op.cancel();
+                }
+            }
+            // Ответ принимается только из окна подтверждения, не со страниц Atom.
+            "dl_confirm" if from == Source::Popup && matches!(self.popup, Some((PopupKind::Confirm, _))) => self.on_confirm(arg == "save"),
             "check_update" => self.check_updates(true),
             "update" => {
                 if let Some(updater::Found::Ready { installer, .. }) = &self.update {
@@ -824,7 +861,7 @@ impl App {
         let args = pages::STARTED_ARGS.get().cloned().unwrap_or_default();
         let (shared, token) = (self.shared.clone(), self.token.clone());
         let p = self.proxy.clone();
-        let (p_load, p_title, p_dl, p_done, p_nav) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
+        let (p_load, p_title, p_nav) = (p.clone(), p.clone(), p.clone());
         let (nav_shared, nav_net) = (self.shared.clone(), net.clone());
         let view = windows_options(WebViewBuilder::new_with_web_context(&mut self.context), &args, site_theme(s.dark_mode()))
             .with_bounds(content_bounds(w, h))
@@ -845,13 +882,6 @@ impl App {
             })
             .with_document_title_changed_handler(move |title| {
                 let _ = p_title.send_event(UserEvent::Title(id, title));
-            })
-            .with_download_started_handler(move |url, path| {
-                let _ = p_dl.send_event(UserEvent::DownloadStarted(id, url, path.clone()));
-                true
-            })
-            .with_download_completed_handler(move |url, path, ok| {
-                let _ = p_done.send_event(UserEvent::DownloadFinished(url, path, ok));
             })
             .build_as_child(&self.window)
             .ok()?;
@@ -890,6 +920,12 @@ impl App {
         }
         // Ссылки «в новой вкладке» открываются в этой панели как окно сайта (Referer,
         // связь с открывшей страницей, формы — как в Chrome).
+        // Загрузки: движок ждёт решения Atom (подтверждение программы, «Сохранить как»).
+        let (asks, p_ask) = (self.download_asks.clone(), self.proxy.clone());
+        engine::on_download_starting(&view, move |ask| {
+            asks.borrow_mut().push_back((id, ask));
+            let _ = p_ask.send_event(UserEvent::DownloadAsk);
+        });
         let (popups, p_popup) = (self.popups.clone(), self.proxy.clone());
         engine::on_new_window(&view, move |popup| {
             popups.borrow_mut().push_back(popup);
@@ -1448,10 +1484,15 @@ impl App {
                 pages::menu(&self.token, &lang).replace("__ATOM_AWAKE__", &awake)
             }
             PopupKind::Suggest => pages::suggest(&self.token, &lang),
+            PopupKind::Confirm => {
+                let Some((_, ask)) = &self.confirming else { return };
+                pages::confirm(&self.token, &lang, &self.confirm_data(ask))
+            }
+            PopupKind::Downloads => pages::dlpanel(&self.token, &lang, &self.download_panel_data()),
         };
         let args = pages::STARTED_ARGS.get().cloned().unwrap_or_default();
         let proxy = self.proxy.clone();
-        let rows = self.tabs.len() + 2;
+        let rows = if kind == PopupKind::Downloads { self.download_panel_rows() } else { self.tabs.len() + 2 };
         let bounds = if kind == PopupKind::Suggest { self.suggest_bounds() } else { popup_bounds(w, kind, rows) };
         let popup = windows_options(WebViewBuilder::new_with_web_context(&mut self.context), &args, Theme::Dark)
             .with_bounds(bounds)
@@ -1469,7 +1510,7 @@ impl App {
             let js = match kind {
                 PopupKind::Memory => "atom.setMemoryOpen(true)",
                 PopupKind::Menu => "atom.setMenuOpen(true)",
-                PopupKind::Suggest => "0",
+                PopupKind::Suggest | PopupKind::Confirm | PopupKind::Downloads => "0",
             };
             let _ = self.bar.evaluate_script(&format!("window.atom && {js}"));
             if kind == PopupKind::Memory {
@@ -1480,6 +1521,16 @@ impl App {
 
     fn close_popup(&mut self) {
         if let Some((kind, _)) = self.popup.take() {
+            if kind == PopupKind::Confirm {
+                // Окно закрылось не кнопкой «Сохранить» — файл не сохраняется.
+                if let Some((tab, ask)) = self.confirming.take() {
+                    testhooks::log(&format!("confirm-closed url={}", ask.url));
+                    engine::cancel_download(ask);
+                    self.drop_blank_popup(tab, None);
+                }
+                let p = self.proxy.clone();
+                let _ = p.send_event(UserEvent::DownloadAsk); // следующая в очереди
+            }
             if kind == PopupKind::Suggest {
                 self.suggestions.clear();
                 return; // фокус остаётся в адресной строке
@@ -1606,52 +1657,152 @@ impl App {
 
     // ───────────────────────── загрузки ─────────────────────────
 
-    fn on_download_started(&mut self, tab: u64, url: String, path: PathBuf) {
-        testhooks::log(&format!("download-started tab={tab} url={url} path={}", path.display()));
-        // Окно сайта, которое сразу стало загрузкой, — пустая вкладка: убираем её, как Chrome.
-        // Панель движка прячем и держим до конца загрузки: с ней закрылась бы и загрузка.
-        let blank = self.tabs.iter().find(|t| t.id == tab).is_some_and(|t| {
-            t.popup_blank && t.view.as_ref().is_none_or(|v| v.url().map(|u| u.is_empty() || u == "about:blank").unwrap_or(true))
-        });
-        if blank {
-            testhooks::log(&format!("close-blank tab={tab}"));
-            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
-                t.url.clear(); // не попадёт в «Вернуть закрытую вкладку»
-                if let Some(view) = t.view.take() {
-                    let _ = view.set_visible(false);
-                    self.parked.push((url.clone(), view));
+    /// Следующая загрузка из очереди: подтверждение (для программ), место, приём.
+    /// Пока открыто окно подтверждения, остальные ждут.
+    fn next_download_ask(&mut self) {
+        while self.confirming.is_none() {
+            let Some((tab, ask)) = self.download_asks.borrow_mut().pop_front() else { return };
+            let name = file_name(&ask.path, &ask.url);
+            testhooks::log(&format!("download-ask tab={tab} url={} name={name}", ask.url));
+            if self.shared.settings().confirm_programs && atom_core::download::is_program(&name) {
+                self.confirming = Some((tab, ask));
+                self.toggle_popup(PopupKind::Confirm);
+                if matches!(self.popup, Some((PopupKind::Confirm, _))) {
+                    testhooks::log(&format!("confirm-shown name={name}"));
+                    if testhooks::get().confirm.is_some() {
+                        self.test_confirm_at = Some(Instant::now() + Duration::from_millis(1500));
+                    }
+                } else if let Some((tab, ask)) = self.confirming.take() {
+                    // Окно не открылось — безопаснее не сохранять.
+                    engine::cancel_download(ask);
+                    self.drop_blank_popup(tab, None);
+                    continue;
                 }
+                return;
             }
-            self.close_tab(tab);
+            self.accept_download(tab, ask);
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| url.rsplit('/').next().unwrap_or("download").to_string());
+    }
+
+    /// Ответ в окне подтверждения.
+    fn on_confirm(&mut self, save: bool) {
+        let Some((tab, ask)) = self.confirming.take() else { return };
+        testhooks::log(&format!("confirm-{} url={}", if save { "save" } else { "cancel" }, ask.url));
+        self.close_popup();
+        if save {
+            self.accept_download(tab, ask);
+        } else {
+            engine::cancel_download(ask);
+            self.drop_blank_popup(tab, None);
+        }
+    }
+
+    /// Принять загрузку: место — из «Сохранить как» (если включено) или папка «Загрузки».
+    fn accept_download(&mut self, tab: u64, ask: engine::DownloadAsk) {
+        let path = if self.shared.settings().ask_save_path {
+            testhooks::log(&format!("save-dialog name={}", file_name(&ask.path, &ask.url)));
+            let all = match self.language().as_str() {
+                "ru" => "Все файлы",
+                "uk" => "Усі файли",
+                _ => "All files",
+            };
+            savedlg::ask(main_hwnd(&self.window), &ask.path, all)
+        } else {
+            Some(ask.path.clone())
+        };
+        let Some(path) = path else {
+            testhooks::log(&format!("save-dialog-cancel url={}", ask.url));
+            engine::cancel_download(ask);
+            self.drop_blank_popup(tab, None);
+            return;
+        };
+        let id = self.next_download_id;
+        self.next_download_id += 1;
+        let url = ask.url.clone();
+        let total = ask.total;
+        let p = self.proxy.clone();
+        let handle = engine::finish_download(ask, &path, move |ev| {
+            let _ = p.send_event(match ev {
+                engine::DownloadEvent::Progress(got, total) => UserEvent::DownloadProgress(id, got, total),
+                engine::DownloadEvent::Done(ok, path) => UserEvent::DownloadFinished(id, ok, path),
+            });
+        });
+        if let Some(handle) = handle {
+            self.download_ops.insert(id, handle);
+        }
+        testhooks::log(&format!("download-started tab={tab} url={url} path={}", path.display()));
+        let page = self.tabs.iter().find(|t| t.id == tab).map(|t| t.url.clone()).unwrap_or_default();
+        let host = atom_core::download::host(&page).or_else(|| atom_core::download::host(&url)).unwrap_or_default();
         let item = Download {
-            id: self.next_download_id,
-            url,
+            id,
+            name: file_name(&path, &url),
+            url: url.clone(),
             path: path.to_string_lossy().into_owned(),
-            name,
             state: "progress",
             time: store::now(),
             tab,
+            host,
+            got: 0,
+            total,
         };
-        self.next_download_id += 1;
         if let Ok(mut d) = self.shared.downloads.lock() {
             d.push(item);
         }
+        self.drop_blank_popup(tab, Some(url));
         self.push_downloads();
         self.refresh_internal(pages::DOWNLOADS_URL);
+        // Каждую загрузку видно сразу: панель открывается сама.
+        if matches!(self.popup, Some((PopupKind::Downloads, _))) {
+            self.push_download_panel();
+        } else {
+            self.toggle_popup(PopupKind::Downloads);
+        }
     }
 
-    fn on_download_finished(&mut self, url: String, path: Option<PathBuf>, ok: bool) {
-        testhooks::log(&format!("download-finished ok={ok} url={url} path={:?}", path));
-        self.parked.retain(|(u, _)| *u != url);
+    /// Окно сайта, которое сразу стало загрузкой, — пустая вкладка: убираем её, как Chrome.
+    /// `park` — адрес идущей загрузки: панель движка прячется и живёт до её конца
+    /// (с панелью закрылась бы и загрузка).
+    fn drop_blank_popup(&mut self, tab: u64, park: Option<String>) {
+        let blank = self.tabs.iter().find(|t| t.id == tab).is_some_and(|t| {
+            t.popup_blank && t.view.as_ref().is_none_or(|v| v.url().map(|u| u.is_empty() || u == "about:blank").unwrap_or(true))
+        });
+        if !blank {
+            return;
+        }
+        testhooks::log(&format!("close-blank tab={tab}"));
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+            t.url.clear(); // не попадёт в «Вернуть закрытую вкладку»
+            if let (Some(url), Some(view)) = (park, t.view.take()) {
+                let _ = view.set_visible(false);
+                self.parked.push((url, view));
+            }
+        }
+        self.close_tab(tab);
+    }
+
+    fn on_download_progress(&mut self, id: u64, got: u64, total: Option<u64>) {
         if let Ok(mut d) = self.shared.downloads.lock() {
-            if let Some(item) = d.iter_mut().rev().find(|i| i.url == url && i.state == "progress") {
+            if let Some(item) = d.iter_mut().find(|i| i.id == id) {
+                item.got = got;
+                if total.is_some() {
+                    item.total = total;
+                }
+            }
+        }
+        self.push_download_panel();
+    }
+
+    fn on_download_finished(&mut self, id: u64, ok: bool, path: Option<PathBuf>) {
+        self.download_ops.remove(&id);
+        let mut url = String::new();
+        if let Ok(mut d) = self.shared.downloads.lock() {
+            if let Some(item) = d.iter_mut().find(|i| i.id == id) {
+                url = item.url.clone();
                 item.state = if ok { "done" } else { "failed" };
-                if let Some(p) = path {
+                if ok && item.total.is_none() {
+                    item.total = Some(item.got);
+                }
+                if let Some(p) = path.filter(|_| ok) {
                     item.path = p.to_string_lossy().into_owned();
                     if let Some(n) = p.file_name() {
                         item.name = n.to_string_lossy().into_owned();
@@ -1659,8 +1810,34 @@ impl App {
                 }
             }
         }
+        testhooks::log(&format!("download-finished ok={ok} url={url}"));
+        self.parked.retain(|(u, _)| *u != url);
         self.push_downloads();
+        self.push_download_panel();
         self.refresh_internal(pages::DOWNLOADS_URL);
+    }
+
+    fn confirm_data(&self, ask: &engine::DownloadAsk) -> serde_json::Value {
+        serde_json::json!({ "name": file_name(&ask.path, &ask.url), "host": atom_core::download::host(&ask.url), "size": ask.total })
+    }
+
+    /// Последние 5 загрузок для панели, новые сверху.
+    fn download_panel_data(&self) -> serde_json::Value {
+        let d = self.shared.downloads.lock().map(|d| d.iter().rev().take(5).cloned().collect::<Vec<_>>()).unwrap_or_default();
+        serde_json::to_value(d).unwrap_or_default()
+    }
+
+    fn download_panel_rows(&self) -> usize {
+        self.shared.downloads.lock().map(|d| d.len().min(5)).unwrap_or(1)
+    }
+
+    fn push_download_panel(&self) {
+        if let Some((PopupKind::Downloads, popup)) = &self.popup {
+            let data = self.download_panel_data();
+            let _ = popup.evaluate_script(&format!("window.atom && atom.setList({})", pages::script_json(&data)));
+            let (w, _) = logical_size(&self.window);
+            let _ = popup.set_bounds(popup_bounds(w, PopupKind::Downloads, self.download_panel_rows()));
+        }
     }
 
     fn push_downloads(&self) {
@@ -1747,6 +1924,8 @@ impl App {
             "shared_processes" => s.shared_processes = on,
             "freeze_seconds" => s.freeze_seconds = value.parse().ok().filter(|v| sleep::FREEZE_CHOICES.contains(v)).unwrap_or(s.freeze_seconds),
             "mem_per_tab" => s.mem_per_tab = on,
+            "ask_save_path" => s.ask_save_path = on,
+            "confirm_programs" => s.confirm_programs = on,
             _ => known = false,
         });
         if !known {
@@ -2147,10 +2326,32 @@ fn content_bounds(width: f64, height: f64) -> Rect {
 }
 
 /// Всплывающее окно под правым краем панели.
+/// Имя файла загрузки: из пути, иначе из адреса.
+fn file_name(path: &std::path::Path, url: &str) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("download").to_string())
+}
+
+/// Окно Atom для «Сохранить как» (модальное к нему).
+#[cfg(windows)]
+fn main_hwnd(window: &Window) -> isize {
+    use tao::platform::windows::WindowExtWindows;
+    window.hwnd() as isize
+}
+
+#[cfg(not(windows))]
+fn main_hwnd(_: &Window) -> isize {
+    0
+}
+
 fn popup_bounds(width: f64, kind: PopupKind, rows: usize) -> Rect {
     let (w, h) = match kind {
         PopupKind::Memory => (360.0, (126.0 + 37.0 * rows as f64).clamp(230.0, 560.0)),
         PopupKind::Menu | PopupKind::Suggest => (290.0, 372.0),
+        PopupKind::Confirm => (330.0, 268.0),
+        PopupKind::Downloads => (350.0, 96.0 + 58.0 * rows.max(1) as f64),
     };
     Rect {
         position: LogicalPosition::new((width - w - 12.0).max(0.0), BAR_HEIGHT + 6.0).into(),

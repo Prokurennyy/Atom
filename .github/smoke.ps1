@@ -25,11 +25,50 @@ $web = Start-Process python -ArgumentList '.github/test-server.py', '8123' -Pass
 Start-Sleep 2
 $page = 'http://127.0.0.1:8123/page.html'
 
-function New-Profile($name) {
+function New-Profile($name, $extra = '') {
   $dir = Join-Path $env:RUNNER_TEMP "atom-$name-$(Get-Random)"
   New-Item -ItemType Directory -Force $dir | Out-Null
-  '{"search_engine":"google","startup":"new","auto_update":false}' | Out-File -Encoding utf8NoBOM (Join-Path $dir 'settings.json')
+  "{`"search_engine`":`"google`",`"startup`":`"new`",`"auto_update`":false$extra}" | Out-File -Encoding utf8NoBOM (Join-Path $dir 'settings.json')
   $dir
+}
+
+# Нажимает «Сохранить» в окнах Windows «Сохранить как», которые открыл Atom, и пишет их заголовки.
+function Start-DialogClicker($seconds, $log) {
+  Start-Job -ArgumentList $seconds, $log -ScriptBlock {
+    param($seconds, $log)
+    Add-Type -TypeDefinition @'
+using System; using System.Text; using System.Diagnostics; using System.Runtime.InteropServices; using System.Collections.Generic;
+public static class Dlg {
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+  [DllImport("user32.dll")] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static List<string> PressSave() {
+    var done = new List<string>();
+    EnumWindows((h, l) => {
+      var c = new StringBuilder(64); GetClassName(h, c, 64);
+      if (c.ToString() != "#32770" || !IsWindowVisible(h)) return true;
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      string name; try { name = Process.GetProcessById((int)pid).ProcessName; } catch { return true; }
+      if (name != "atom") return true;
+      var t = new StringBuilder(256); GetWindowText(h, t, 256);
+      SendMessage(h, 0x0111, (IntPtr)1, IntPtr.Zero); // WM_COMMAND IDOK — «Сохранить»
+      done.Add(t.ToString());
+      return true;
+    }, IntPtr.Zero);
+    return done;
+  }
+}
+'@
+    $end = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $end) {
+      foreach ($t in [Dlg]::PressSave()) { Add-Content $log "окно «$t»: нажато «Сохранить»" }
+      Start-Sleep -Milliseconds 700
+    }
+  }
 }
 
 function Start-Atom($profile, $test, [string[]] $urls) {
@@ -125,7 +164,7 @@ try {
     }
     'download' {
       # Три вида загрузки: прямая ссылка, <a download> со страницы и настоящий файл с GitHub (через переадресацию).
-      $prof = New-Profile 'download'
+      $prof = New-Profile 'download' ',"ask_save_path":false,"confirm_programs":false'
       $dl = Join-Path $env:USERPROFILE 'Downloads'
       Remove-Item -ErrorAction SilentlyContinue (Join-Path $dl '*')
       $gh = 'https://github.com/Prokurennyy/Atom/releases/download/v0.1.0-alpha.11/atom-bench-windows-x64.exe'
@@ -149,7 +188,48 @@ try {
       }
       Get-ChildItem $dl -ErrorAction SilentlyContinue | ForEach-Object { "[download] в папке: $($_.Name) $($_.Length)" }
       Get-Content -ErrorAction SilentlyContinue (Join-Path $Out 'server.log') | Select-String 'guarded' | ForEach-Object { "[download] сервер: $_" }
-      if ($miss) { throw "[download] не скачались: $($miss -join ', ')" }
+      if ($miss) { Write-Host "::notice title=download::НЕТ: $($miss -join ', ')"; throw "[download] не скачались: $($miss -join ', ')" }
+      Write-Host "::notice title=download::все 8 видов загрузки сохранены"
+    }
+    'guard' {
+      # Защита загрузок с настройками по умолчанию (оба переключателя включены).
+      $dl = Join-Path $env:USERPROFILE 'Downloads'
+      Remove-Item -ErrorAction SilentlyContinue (Join-Path $dl '*')
+      $fail = @()
+
+      # 1. Невидимая ссылка на evil.exe, «Отменить» в подтверждении; photo.zip — через «Сохранить как».
+      $prof = New-Profile 'guard1'
+      $clog = Join-Path $Out 'dialogs1.log'
+      $job = Start-DialogClicker 35 $clog
+      $p = Start-Atom $prof 'confirm-cancel' @('http://127.0.0.1:8123/evil.html', 'http://127.0.0.1:8123/photo.zip')
+      Watch $p 30 'guard'
+      $p.CloseMainWindow() | Out-Null; Start-Sleep 3; if (-not $p.HasExited) { $p.Kill() }
+      Wait-Job $job -Timeout 10 | Out-Null; Remove-Job $job -Force
+      $log = Get-Content -ErrorAction SilentlyContinue (Join-Path $prof 'test.log') | Where-Object { $_ -notmatch '^(nav|blocked) ' }
+      $log | ForEach-Object { "[guard] log: $_" }
+      Get-Content -ErrorAction SilentlyContinue $clog | ForEach-Object { "[guard] $_" }
+      if (Test-Path (Join-Path $dl 'evil.exe')) { $fail += 'evil.exe сохранился без подтверждения' } else { '[guard] evil.exe не сохранён' }
+      if (-not ($log -match '^confirm-shown name=evil.exe')) { $fail += 'окно подтверждения для evil.exe не показано' }
+      if (-not ($log -match '^save-dialog name=photo.zip')) { $fail += '«Сохранить как» для photo.zip не открылось' }
+      if (Test-Path (Join-Path $dl 'photo.zip')) { '[guard] photo.zip сохранён через «Сохранить как»' } else { $fail += 'photo.zip не сохранён' }
+
+      # 2. Прямая ссылка на setup.exe, «Сохранить» в подтверждении, затем «Сохранить как».
+      $prof = New-Profile 'guard2'
+      $clog = Join-Path $Out 'dialogs2.log'
+      $job = Start-DialogClicker 30 $clog
+      $p = Start-Atom $prof 'confirm-save' @('http://127.0.0.1:8123/setup.exe')
+      Watch $p 25 'guard'
+      $p.CloseMainWindow() | Out-Null; Start-Sleep 3; if (-not $p.HasExited) { $p.Kill() }
+      Wait-Job $job -Timeout 10 | Out-Null; Remove-Job $job -Force
+      $log = Get-Content -ErrorAction SilentlyContinue (Join-Path $prof 'test.log') | Where-Object { $_ -notmatch '^(nav|blocked) ' }
+      $log | ForEach-Object { "[guard] log: $_" }
+      Get-Content -ErrorAction SilentlyContinue $clog | ForEach-Object { "[guard] $_" }
+      $s = Get-Item -ErrorAction SilentlyContinue (Join-Path $dl 'setup.exe')
+      if ($s -and $s.Length -eq 200000) { '[guard] setup.exe сохранён после «Сохранить»' } else { $fail += 'setup.exe не сохранён после подтверждения' }
+
+      foreach ($f in $fail) { Write-Host "::notice title=guard::НЕТ: $f" }
+      if ($fail) { throw "[guard] $($fail -join '; ')" }
+      Write-Host "::notice title=guard::все проверки защиты загрузок пройдены"
     }
     default { throw "Неизвестный режим $Mode" }
   }

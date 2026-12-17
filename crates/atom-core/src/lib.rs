@@ -4,6 +4,7 @@
 pub mod bookmarks;
 pub mod filters;
 pub mod history;
+pub mod download;
 pub mod ipc;
 pub mod launch;
 pub mod navigation;

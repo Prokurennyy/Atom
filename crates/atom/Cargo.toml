@@ -20,5 +20,5 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 # Те же версии, что у wry: прямой доступ к WebView2 для заморозки страниц.
 webview2-com = "0.39"
 # Та же версия, что у webview2-com: тип IStream для ответа «заблокировано».
-windows = { version = "0.62", features = ["Win32_System_Com"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 windows-core = "0.62"

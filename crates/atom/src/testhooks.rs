@@ -21,6 +21,8 @@ pub struct Hooks {
     pub crash_at_start: bool,
     /// Адреса для новых вкладок в `memory-stress` (`ATOM_TEST_URL`, иначе about:blank).
     pub url: String,
+    /// Ответ в окне подтверждения программы через 1,5 с: `confirm-save` / `confirm-cancel`.
+    pub confirm: Option<bool>,
 }
 
 pub fn get() -> &'static Hooks {
@@ -39,6 +41,7 @@ pub fn get() -> &'static Hooks {
             memory_stress: has("memory-stress"),
             crash_at_start: has("crash-at-start"),
             url: std::env::var("ATOM_TEST_URL").unwrap_or_else(|_| "about:blank".into()),
+            confirm: if has("confirm-save") { Some(true) } else if has("confirm-cancel") { Some(false) } else { None },
         }
     })
 }

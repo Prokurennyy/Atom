@@ -48,9 +48,12 @@ mod imp {
     use crate::memory;
     use webview2_com::{
         take_pwstr, AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler, ClearBrowsingDataCompletedHandler,
-        GetProcessExtendedInfosCompletedHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
+        GetProcessExtendedInfosCompletedHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler, NewWindowRequestedEventHandler, DownloadStartingEventHandler,
+        BytesReceivedChangedEventHandler, StateChangedEventHandler,
         TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
     };
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
     use windows::Win32::System::Com::IStream;
     use windows_core::{w, Interface, BOOL, HSTRING, PWSTR};
 
@@ -214,6 +217,117 @@ mod imp {
                 let _ = popup.args.SetNewWindow(&view.webview());
             }
             let _ = popup.deferral.Complete();
+        }
+    }
+
+    /// Сайт начинает загрузку. Движок ждёт ответа (`finish_download` или `cancel_download`):
+    /// до этого файл не сохраняется — Atom успевает спросить подтверждение и место.
+    pub struct DownloadAsk {
+        args: ICoreWebView2DownloadStartingEventArgs,
+        deferral: ICoreWebView2Deferral,
+        pub url: String,
+        /// Куда движок сохранил бы файл (папка «Загрузки» + имя с сайта).
+        pub path: PathBuf,
+        /// Размер, если сайт его сообщил.
+        pub total: Option<u64>,
+    }
+
+    /// Что происходит с принятой загрузкой.
+    pub enum DownloadEvent {
+        Progress(u64, Option<u64>),
+        Done(bool, Option<PathBuf>),
+    }
+
+    /// Идущая загрузка: её можно отменить из окна загрузок.
+    pub struct DownloadHandle(ICoreWebView2DownloadOperation);
+
+    impl DownloadHandle {
+        pub fn cancel(&self) {
+            unsafe {
+                let _ = self.0.Cancel();
+            }
+        }
+    }
+
+    pub fn on_download_starting(view: &WebView, f: impl Fn(DownloadAsk) + 'static) {
+        let Ok(webview4) = view.webview().cast::<ICoreWebView2_4>() else { return };
+        let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let op = args.DownloadOperation()?;
+                let mut uri = PWSTR::null();
+                op.Uri(&mut uri)?;
+                let url = take_pwstr(uri);
+                let mut path = PWSTR::null();
+                args.ResultFilePath(&mut path)?;
+                let path = PathBuf::from(take_pwstr(path));
+                let mut total = 0i64;
+                let _ = op.TotalBytesToReceive(&mut total);
+                let deferral = args.GetDeferral()?;
+                f(DownloadAsk { args, deferral, url, path, total: (total > 0).then_some(total as u64) });
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = webview4.add_DownloadStarting(&handler, &mut token);
+        }
+    }
+
+    /// Отказ: файл не сохраняется.
+    pub fn cancel_download(ask: DownloadAsk) {
+        unsafe {
+            let _ = ask.args.SetCancel(true);
+            let _ = ask.deferral.Complete();
+        }
+    }
+
+    /// Принять загрузку в `path`. Ход и итог приходят в `on` (ход — не чаще 4 раз в секунду).
+    pub fn finish_download(ask: DownloadAsk, path: &Path, on: impl Fn(DownloadEvent) + 'static) -> Option<DownloadHandle> {
+        unsafe {
+            let op = ask.args.DownloadOperation().ok();
+            let _ = ask.args.SetResultFilePath(&HSTRING::from(path.as_os_str()));
+            let _ = ask.args.SetHandled(true); // своё окно загрузок вместо окна движка
+            let handle = op.map(|op| {
+                let on = std::rc::Rc::new(on);
+                let last = std::rc::Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
+                let on_bytes = on.clone();
+                let mut token = 0i64;
+                let _ = op.add_BytesReceivedChanged(
+                    &BytesReceivedChangedEventHandler::create(Box::new(move |op, _| {
+                        let Some(op) = op else { return Ok(()) };
+                        let now = std::time::Instant::now();
+                        if last.get().is_some_and(|t| now.duration_since(t) < Duration::from_millis(250)) {
+                            return Ok(());
+                        }
+                        last.set(Some(now));
+                        let (mut got, mut total) = (0i64, 0i64);
+                        op.BytesReceived(&mut got)?;
+                        let _ = op.TotalBytesToReceive(&mut total);
+                        on_bytes(DownloadEvent::Progress(got.max(0) as u64, (total > 0).then_some(total as u64)));
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+                let _ = op.add_StateChanged(
+                    &StateChangedEventHandler::create(Box::new(move |op, _| {
+                        let Some(op) = op else { return Ok(()) };
+                        let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                        op.State(&mut state)?;
+                        if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                            let ok = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+                            let mut p = PWSTR::null();
+                            let path = op.ResultFilePath(&mut p).ok().map(|_| PathBuf::from(take_pwstr(p)));
+                            on(DownloadEvent::Done(ok, path));
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+                DownloadHandle(op)
+            });
+            let _ = ask.deferral.Complete();
+            handle
         }
     }
 
@@ -414,6 +528,7 @@ pub use imp::*;
 #[cfg(not(windows))]
 mod imp {
     use super::{Clear, Proc, ScriptSlot};
+    use std::path::{Path, PathBuf};
     use wry::WebView;
     pub fn processes(_: &WebView, _: impl FnOnce(Vec<Proc>) + 'static) {}
     pub fn processes_opts(_: &WebView, _: u8, _: impl FnOnce(Vec<Proc>) + 'static) {}
@@ -427,6 +542,24 @@ mod imp {
     }
     pub fn on_new_window(_: &WebView, _: impl Fn(Popup) + 'static) {}
     pub fn finish_popup(_: Popup, _: Option<&WebView>) {}
+    pub struct DownloadAsk {
+        pub url: String,
+        pub path: PathBuf,
+        pub total: Option<u64>,
+    }
+    pub enum DownloadEvent {
+        Progress(u64, Option<u64>),
+        Done(bool, Option<PathBuf>),
+    }
+    pub struct DownloadHandle;
+    impl DownloadHandle {
+        pub fn cancel(&self) {}
+    }
+    pub fn on_download_starting(_: &WebView, _: impl Fn(DownloadAsk) + 'static) {}
+    pub fn cancel_download(_: DownloadAsk) {}
+    pub fn finish_download(_: DownloadAsk, _: &Path, _: impl Fn(DownloadEvent) + 'static) -> Option<DownloadHandle> {
+        None
+    }
     pub fn freeze(_: &WebView, _: bool) {}
     pub fn playing_audio(_: &WebView) -> bool {
         false

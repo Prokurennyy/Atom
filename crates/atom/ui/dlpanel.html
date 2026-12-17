@@ -1,0 +1,94 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0a0a;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: #f2f2f2; user-select: none; }
+  @keyframes pop { from { opacity: 0; transform: scale(.92) translateY(-8px); } to { opacity: 1; transform: none; } }
+  .card { position: absolute; inset: 0; box-sizing: border-box; padding: 10px 6px 6px; background: #141414; border: 1px solid #2c2c2c;
+    border-radius: 22px; box-shadow: inset 0 1px 0 rgba(255,255,255,.1); animation: pop .3s cubic-bezier(.34,1.6,.5,1); transform-origin: top right;
+    display: flex; flex-direction: column; }
+  .cap { font-size: 12px; color: #8a8a8a; padding: 2px 12px 6px; }
+  .item { display: flex; gap: 10px; align-items: center; padding: 8px 10px; border-radius: 14px; }
+  .item:hover { background: #1b1b1b; }
+  .item svg.f { flex: none; }
+  .body { flex: 1; min-width: 0; cursor: default; }
+  .body.open { cursor: pointer; }
+  .name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .failed .name { color: #8a8a8a; text-decoration: line-through; }
+  .bar { height: 3px; background: #2a2a2a; border-radius: 2px; margin: 6px 0 4px; overflow: hidden; }
+  .bar i { display: block; height: 3px; background: #f2f2f2; border-radius: 2px; transition: width .25s; }
+  .bar.unknown i { width: 30% !important; animation: slide 1.2s linear infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+  .sub { font-size: 11px; color: #8a8a8a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .act { flex: none; width: 28px; height: 28px; border: 0; border-radius: 10px; background: transparent; color: #8a8a8a; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; }
+  .act:hover { background: #262626; color: #f2f2f2; }
+  .all { margin-top: auto; border: 0; background: transparent; color: #f2f2f2; font: inherit; font-size: 13px; text-align: left;
+    padding: 10px 12px; border-radius: 14px; cursor: pointer; }
+  .all:hover { background: #1f1f1f; }
+  #list { overflow: hidden; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="cap" id="cap"></div>
+  <div id="list"></div>
+  <button class="all" id="all"></button>
+</div>
+<script>
+  const TOKEN = '__ATOM_TOKEN__';
+  const send = (cmd, arg) => window.ipc.postMessage(TOKEN + '|' + cmd + '|' + (arg ?? ''));
+  const LANG = ('__ATOM_LANG__' || 'en').slice(0, 2);
+  const L = ({
+    ru: { cap: 'Загрузки', all: 'Все загрузки', of: 'из', done: 'Готово', failed: 'Не удалось', cancel: 'Отменить загрузку', folder: 'Показать в папке', units: ['Б', 'КБ', 'МБ', 'ГБ'] },
+    uk: { cap: 'Завантаження', all: 'Усі завантаження', of: 'з', done: 'Готово', failed: 'Не вдалося', cancel: 'Скасувати завантаження', folder: 'Показати в папці', units: ['Б', 'КБ', 'МБ', 'ГБ'] },
+    en: { cap: 'Downloads', all: 'All downloads', of: 'of', done: 'Done', failed: 'Failed', cancel: 'Cancel download', folder: 'Show in folder', units: ['B', 'KB', 'MB', 'GB'] }
+  })[LANG] || { cap: 'Downloads', all: 'All downloads', of: 'of', done: 'Done', failed: 'Failed', cancel: 'Cancel download', folder: 'Show in folder', units: ['B', 'KB', 'MB', 'GB'] };
+  const size = (b) => { let i = 0; while (b >= 1024 && i < 3) { b /= 1024; i++; }
+    return (i ? b.toLocaleString(LANG, { maximumFractionDigits: 1 }) : Math.round(b)) + ' ' + L.units[i]; };
+  const FILE = '<svg class="f" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#f2f2f2" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>';
+  const X = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+  const DIR = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+  const $ = (id) => document.getElementById(id);
+  $('cap').textContent = L.cap; $('all').textContent = L.all;
+  $('all').addEventListener('click', () => send('open_downloads'));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') send('popup_close'); });
+  window.atom = {
+    setList(items) {
+      const list = $('list'); list.textContent = '';
+      for (const d of items) {
+        const row = document.createElement('div'); row.className = 'item' + (d.state === 'failed' ? ' failed' : '');
+        row.innerHTML = FILE;
+        const body = document.createElement('div'); body.className = 'body' + (d.state === 'done' ? ' open' : '');
+        const name = document.createElement('div'); name.className = 'name'; name.textContent = d.name;
+        body.appendChild(name);
+        if (d.state === 'progress') {
+          const bar = document.createElement('div'); bar.className = 'bar' + (d.total ? '' : ' unknown');
+          const fill = document.createElement('i'); fill.style.width = d.total ? Math.min(100, d.got / d.total * 100) + '%' : '30%';
+          bar.appendChild(fill); body.appendChild(bar);
+        }
+        const sub = document.createElement('div'); sub.className = 'sub';
+        const what = d.state === 'progress' ? (d.total ? size(d.got) + ' ' + L.of + ' ' + size(d.total) : size(d.got))
+                   : d.state === 'done' ? (d.total ? size(d.total) : L.done) : L.failed;
+        sub.textContent = (d.host ? d.host + ' · ' : '') + what;
+        body.appendChild(sub);
+        if (d.state === 'done') body.addEventListener('click', () => send('download_open', d.id));
+        row.appendChild(body);
+        if (d.state !== 'failed') {
+          const b = document.createElement('button'); b.className = 'act';
+          if (d.state === 'progress') { b.innerHTML = X; b.title = L.cancel; b.addEventListener('click', () => send('dl_cancel', d.id)); }
+          else { b.innerHTML = DIR; b.title = L.folder; b.addEventListener('click', () => send('download_show', d.id)); }
+          b.setAttribute('aria-label', b.title);
+          row.appendChild(b);
+        }
+        list.appendChild(row);
+      }
+    }
+  };
+  atom.setList(__ATOM_DATA__);
+</script>
+</body>
+</html>

@@ -69,6 +69,10 @@ pub struct Settings {
     pub startup: String,
     /// Сколько дней хранить историю. 0 — всегда.
     pub history_days: u32,
+    /// Спрашивать, куда сохранять каждый файл (окно Windows «Сохранить как»).
+    pub ask_save_path: bool,
+    /// Подтверждение перед сохранением программ и скриптов (.exe, .msi, .bat…).
+    pub confirm_programs: bool,
     /// Предлагать сохранять пароли (встроенный менеджер паролей движка).
     pub save_passwords: bool,
     /// Автозаполнение форм (адреса, имена).
@@ -131,6 +135,8 @@ impl Default for Settings {
             shared_processes: false,
             startup: "restore".into(),
             history_days: 90,
+            ask_save_path: true,
+            confirm_programs: true,
             save_passwords: true,
             autofill: true,
             adblock: true,

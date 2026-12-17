@@ -1,0 +1,68 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0a0a;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: #f2f2f2; user-select: none; }
+  @keyframes pop { from { opacity: 0; transform: scale(.92) translateY(-8px); } to { opacity: 1; transform: none; } }
+  .card { position: absolute; inset: 0; box-sizing: border-box; padding: 16px; background: #141414; border: 1px solid #2c2c2c;
+    border-radius: 22px; box-shadow: inset 0 1px 0 rgba(255,255,255,.1); animation: pop .3s cubic-bezier(.34,1.6,.5,1); transform-origin: top right;
+    display: flex; flex-direction: column; }
+  .head { display: flex; gap: 10px; align-items: flex-start; }
+  .head svg { flex: none; margin-top: 1px; }
+  h1 { font-size: 14px; font-weight: 600; margin: 0; }
+  p { font-size: 12px; color: #9a9a9a; margin: 4px 0 0; line-height: 1.5; }
+  .file { margin-top: 12px; background: #0a0a0a; border-radius: 12px; padding: 10px 12px; font-size: 12px; line-height: 1.7; }
+  .name { color: #fff; font-family: Consolas, "Cascadia Mono", monospace; word-break: break-all; user-select: text; }
+  .from { color: #8a8a8a; }
+  .row { display: flex; gap: 8px; margin-top: 12px; }
+  button { flex: 1; height: 34px; border-radius: 12px; font: inherit; font-size: 13px; cursor: pointer;
+    transition: transform .28s cubic-bezier(.34,1.7,.5,1), background .15s; }
+  button:active { transform: scale(.96); }
+  #cancel { background: #f2f2f2; color: #0a0a0a; border: 0; }
+  #cancel:hover { background: #d9d9d9; }
+  #save { background: transparent; color: #f2f2f2; border: 1px solid #4a4a4a; }
+  #save:hover { background: #1f1f1f; }
+  button:focus-visible { outline: 2px solid #8a8a8a; outline-offset: 2px; }
+  .note { font-size: 11px; color: #6f6f6f; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="head">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+    <div><h1 id="title"></h1><p id="hint"></p></div>
+  </div>
+  <div class="file"><div class="name" id="name"></div><div class="from" id="from"></div></div>
+  <div class="row"><button id="cancel"></button><button id="save"></button></div>
+  <div class="note" id="note"></div>
+</div>
+<script>
+  const TOKEN = '__ATOM_TOKEN__';
+  const send = (cmd, arg) => window.ipc.postMessage(TOKEN + '|' + cmd + '|' + (arg || ''));
+  const D = __ATOM_DATA__;
+  const T = ({
+    ru: { title: 'Сайт хочет сохранить программу', hint: 'Программы и скрипты могут менять систему. Сохраняй, только если ты сам начал загрузку и доверяешь сайту.',
+          from: 'с сайта', unknown: 'неизвестного сайта', cancel: 'Отменить', save: 'Сохранить', note: 'Пока ты не нажал «Сохранить», файл не сохраняется.', units: ['Б', 'КБ', 'МБ', 'ГБ'] },
+    uk: { title: 'Сайт хоче зберегти програму', hint: 'Програми й скрипти можуть змінювати систему. Зберігай, лише якщо ти сам почав завантаження і довіряєш сайту.',
+          from: 'з сайту', unknown: 'невідомого сайту', cancel: 'Скасувати', save: 'Зберегти', note: 'Доки ти не натиснув «Зберегти», файл не зберігається.', units: ['Б', 'КБ', 'МБ', 'ГБ'] },
+    en: { title: 'A site wants to save a program', hint: 'Programs and scripts can change your system. Save only if you started this download and trust the site.',
+          from: 'from', unknown: 'an unknown site', cancel: 'Cancel', save: 'Save', note: 'Nothing is saved until you click Save.', units: ['B', 'KB', 'MB', 'GB'] }
+  })[('__ATOM_LANG__' || 'en').slice(0, 2)] || null;
+  const L = T || { title: 'A site wants to save a program', hint: '', from: 'from', unknown: 'an unknown site', cancel: 'Cancel', save: 'Save', note: '', units: ['B', 'KB', 'MB', 'GB'] };
+  const size = (b) => { if (b == null) return ''; let i = 0; while (b >= 1024 && i < 3) { b /= 1024; i++; }
+    return (i ? b.toLocaleString('__ATOM_LANG__' || 'en', { maximumFractionDigits: 1 }) : b) + ' ' + L.units[i]; };
+  const $ = (id) => document.getElementById(id);
+  $('title').textContent = L.title; $('hint').textContent = L.hint; $('note').textContent = L.note;
+  $('cancel').textContent = L.cancel; $('save').textContent = L.save;
+  $('name').textContent = D.name;
+  $('from').textContent = L.from + ' ' + (D.host || L.unknown) + (D.size != null ? ' · ' + size(D.size) : '');
+  $('cancel').addEventListener('click', () => send('dl_confirm', 'cancel'));
+  $('save').addEventListener('click', () => send('dl_confirm', 'save'));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') send('dl_confirm', 'cancel'); });
+  $('cancel').focus(); // Enter по умолчанию — отмена, а не сохранение
+</script>
+</body>
+</html>

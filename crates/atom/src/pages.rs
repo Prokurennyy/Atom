@@ -39,6 +39,8 @@ const SUGGEST_HTML: &str = include_str!("../ui/suggest.html");
 const HISTORY_HTML: &str = include_str!("../ui/history.html");
 const BOOKMARKS_HTML: &str = include_str!("../ui/bookmarks.html");
 const DOWNLOADS_HTML: &str = include_str!("../ui/downloads.html");
+const CONFIRM_HTML: &str = include_str!("../ui/confirm.html");
+const DLPANEL_HTML: &str = include_str!("../ui/dlpanel.html");
 
 /// Загрузка в списке «Загрузки».
 #[derive(Debug, Clone, Serialize)]
@@ -52,6 +54,11 @@ pub struct Download {
     pub time: u64,
     /// Вкладка, которая начала загрузку: пока загрузка идёт, вкладка не засыпает.
     pub tab: u64,
+    /// Сайт, с которого загрузка (для подписи).
+    pub host: String,
+    /// Сколько скачано и сколько всего (если сайт сообщил размер).
+    pub got: u64,
+    pub total: Option<u64>,
 }
 
 /// Данные, которые нужны и окну, и страницам (страницы отдаются из обработчика движка).
@@ -142,6 +149,16 @@ pub fn menu(token: &str, lang: &str) -> String {
     fill(MENU_HTML, token, lang)
 }
 
+/// Окно подтверждения программы; `data` — `{name, host, size}`.
+pub fn confirm(token: &str, lang: &str, data: &serde_json::Value) -> String {
+    fill(CONFIRM_HTML, token, lang).replace("__ATOM_DATA__", &script_json(data))
+}
+
+/// Панель загрузок; `data` — список последних загрузок.
+pub fn dlpanel(token: &str, lang: &str, data: &serde_json::Value) -> String {
+    fill(DLPANEL_HTML, token, lang).replace("__ATOM_DATA__", &script_json(data))
+}
+
 pub fn suggest(token: &str, lang: &str) -> String {
     fill(SUGGEST_HTML, token, lang)
 }
@@ -215,6 +232,8 @@ pub fn serve(req: &Request<Vec<u8>>, token: &str, shared: &Shared) -> Response<C
                 "sleep_on_low_memory": s.sleep_on_low_memory,
                 "shared_processes": s.shared_processes,
                 "save_passwords": s.save_passwords,
+                "ask_save_path": s.ask_save_path,
+                "confirm_programs": s.confirm_programs,
                 "autofill": s.autofill,
                 "history_days": s.history_days.to_string(),
                 "restart_needed": restart_needed(&s),
