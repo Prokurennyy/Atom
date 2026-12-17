@@ -213,6 +213,8 @@ struct App {
     next_download_id: u64,
     /// Запросы сайтов на новое окно, ждущие вкладку (по порядку).
     popups: Rc<RefCell<VecDeque<engine::Popup>>>,
+    /// Панели окон сайтов, ставших загрузкой: вкладки уже нет, панель живёт до конца загрузки.
+    parked: Vec<(String, WebView)>,
     /// `new_tab` создаёт панель для окна сайта: адрес откроет сам движок.
     building_popup: bool,
     last_window: Option<SavedWindow>,
@@ -349,6 +351,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         next_download_id: 1,
         popups: Rc::default(),
         building_popup: false,
+        parked: Vec::new(),
         last_window: saved,
         module_js: String::new(),
         shield_at: None,
@@ -1605,8 +1608,8 @@ impl App {
 
     fn on_download_started(&mut self, tab: u64, url: String, path: PathBuf) {
         testhooks::log(&format!("download-started tab={tab} url={url} path={}", path.display()));
-        // Окно сайта, которое сразу стало загрузкой, — пустая вкладка: закрываем, как Chrome.
-        // Загрузка продолжается: она принадлежит движку, а не вкладке.
+        // Окно сайта, которое сразу стало загрузкой, — пустая вкладка: убираем её, как Chrome.
+        // Панель движка прячем и держим до конца загрузки: с ней закрылась бы и загрузка.
         let blank = self.tabs.iter().find(|t| t.id == tab).is_some_and(|t| {
             t.popup_blank && t.view.as_ref().is_none_or(|v| v.url().map(|u| u.is_empty() || u == "about:blank").unwrap_or(true))
         });
@@ -1614,6 +1617,10 @@ impl App {
             testhooks::log(&format!("close-blank tab={tab}"));
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
                 t.url.clear(); // не попадёт в «Вернуть закрытую вкладку»
+                if let Some(view) = t.view.take() {
+                    let _ = view.set_visible(false);
+                    self.parked.push((url.clone(), view));
+                }
             }
             self.close_tab(tab);
         }
@@ -1640,6 +1647,7 @@ impl App {
 
     fn on_download_finished(&mut self, url: String, path: Option<PathBuf>, ok: bool) {
         testhooks::log(&format!("download-finished ok={ok} url={url} path={:?}", path));
+        self.parked.retain(|(u, _)| *u != url);
         if let Ok(mut d) = self.shared.downloads.lock() {
             if let Some(item) = d.iter_mut().rev().find(|i| i.url == url && i.state == "progress") {
                 item.state = if ok { "done" } else { "failed" };
