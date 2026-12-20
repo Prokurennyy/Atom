@@ -901,6 +901,9 @@ impl App {
             .with_document_title_changed_handler(move |title| {
                 let _ = p_title.send_event(UserEvent::Title(id, title));
             })
+            // Фокус не забирать: фоновая вкладка, созданная во время набора, увела бы нажатия
+            // в скрытое окно (звук ошибки Windows). Фокус ставит `activate`.
+            .with_focused(false)
             .build_as_child(&self.window)
             .ok()?;
 
@@ -1519,6 +1522,9 @@ impl App {
             .with_ipc_handler(move |req| {
                 let _ = proxy.send_event(UserEvent::Message { from: Source::Popup, trusted: true, text: req.into_body() });
             })
+            // Подсказки появляются посреди набора: фокус должен остаться в адресной строке.
+            // Остальным окнам фокус даётся ниже явно.
+            .with_focused(false)
             .build_as_child(&self.window);
         if let Ok(popup) = popup {
             if kind == PopupKind::Suggest {
