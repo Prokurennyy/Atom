@@ -518,6 +518,23 @@ impl App {
     /// Проверочные режимы CI (`testhooks.rs`). В обычном Atom не вызывается.
     fn on_test_tick(&mut self, n: u32) {
         let hooks = testhooks::get();
+        if hooks.typing {
+            match n {
+                60 => {
+                    self.focus_address();
+                    testhooks::log("typing-ready");
+                }
+                // Во время набора — новая фоновая вкладка (как Ctrl+клик или восстановление).
+                78 => {
+                    self.new_tab(&hooks.url, false, false);
+                    testhooks::log("typing-bg-tab");
+                }
+                160 => {
+                    let _ = self.bar.evaluate_script("window.ipc.postMessage(TOKEN + '|testval|' + document.getElementById('addr').value)");
+                }
+                _ => {}
+            }
+        }
         if self.test_confirm_at.is_some_and(|t| Instant::now() >= t) {
             self.test_confirm_at = None;
             self.on_confirm(hooks.confirm == Some(true));
@@ -723,6 +740,7 @@ impl App {
             }
             "clear_passwords" => engine::clear(&self.bar, engine::Clear::Passwords),
             "download_open" | "download_show" => self.open_download(id_arg, cmd == "download_show"),
+            "testval" if from == Source::Bar && testhooks::get().active => testhooks::log(&format!("testval={arg}")),
             "dl_cancel" => {
                 if let Some(op) = self.download_ops.get(&id_arg) {
                     op.cancel();
@@ -1503,6 +1521,9 @@ impl App {
             })
             .build_as_child(&self.window);
         if let Ok(popup) = popup {
+            if kind == PopupKind::Suggest {
+                testhooks::log("suggest-popup");
+            }
             if kind != PopupKind::Suggest {
                 let _ = popup.focus(); // подсказки фокус не забирают: человек печатает
             }

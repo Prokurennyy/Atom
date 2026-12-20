@@ -309,6 +309,30 @@ public static class Win {
       Shot $p 'downloads'
       $p.Kill(); Start-Sleep 2
     }
+    'typing' {
+      # Набор в адресной строке, пока появляются подсказки и создаётся фоновая вкладка.
+      Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class Fg { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); }
+'@
+      $text = '127.0.0.1:8123/page'
+      $prof = New-Profile 'typing'
+      $env:ATOM_TEST_URL = 'http://127.0.0.1:8123/page.html?bg'
+      $p = Start-Atom $prof 'typing' @('http://127.0.0.1:8123/page.html')
+      $log = Join-Path $prof 'test.log'
+      for ($i = 0; $i -lt 60 -and -not (Select-String -Quiet -Path $log -Pattern '^typing-ready' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
+      $p.Refresh(); [Fg]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+      $sh = New-Object -ComObject WScript.Shell
+      foreach ($c in $text.ToCharArray()) { $sh.SendKeys([string]$c); Start-Sleep -Milliseconds 150 }
+      Start-Sleep 9
+      $p.CloseMainWindow() | Out-Null; Start-Sleep 3; if (-not $p.HasExited) { $p.Kill() }
+      Remove-Item Env:ATOM_TEST_URL
+      $lines = Get-Content -ErrorAction SilentlyContinue $log | Where-Object { $_ -match '^(typing|suggest-popup|testval)' }
+      $lines | ForEach-Object { "[typing] log: $_" }
+      $got = ($lines | Where-Object { $_ -like 'testval=*' } | Select-Object -Last 1) -replace '^testval=', ''
+      Write-Host "::notice title=typing::напечатано «$text», в строке «$got»; подсказки открывались: $(@($lines | Where-Object { $_ -eq 'suggest-popup' }).Count)"
+      if ($got -ne $text) { throw "[typing] в адресной строке «$got» вместо «$text»" }
+    }
     default { throw "Неизвестный режим $Mode" }
   }
 } catch {
