@@ -320,7 +320,7 @@ public static class Fg { [DllImport("user32.dll")] public static extern bool Set
       $env:ATOM_TEST_URL = 'http://127.0.0.1:8123/page.html?bg'
       $p = Start-Atom $prof 'typing' @('http://127.0.0.1:8123/page.html')
       $log = Join-Path $prof 'test.log'
-      for ($i = 0; $i -lt 60 -and -not (Select-String -Quiet -Path $log -Pattern '^typing-ready' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
+      for ($i = 0; $i -lt 80 -and -not ((Test-Path $log) -and (Select-String -Quiet -Path $log -Pattern '^typing-ready')); $i++) { Start-Sleep -Milliseconds 250 }
       $p.Refresh(); [Fg]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
       $sh = New-Object -ComObject WScript.Shell
       foreach ($c in $text.ToCharArray()) { $sh.SendKeys([string]$c); Start-Sleep -Milliseconds 150 }
