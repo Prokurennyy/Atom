@@ -28,6 +28,37 @@
   .tile b { width: 40px; height: 40px; border-radius: 999px; background: linear-gradient(180deg, #fff, #dcdcdc); color: #000; display: flex;
     align-items: center; justify-content: center; font-size: 16px; }
   .tile span { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .favs { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; max-width: 640px; }
+  .fav { display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 8px 0 5px; border-radius: 999px; color: #f2f2f2; text-decoration: none;
+    background: linear-gradient(180deg, #222, #161616); box-shadow: inset 0 1px 0 rgba(255,255,255,.1), 0 0 0 1px #2c2c2c; font-size: 13.5px;
+    transition: transform .28s cubic-bezier(.34,1.7,.5,1), background .15s; user-select: none; }
+  .fav:hover { background: linear-gradient(180deg, #2a2a2a, #1c1c1c); }
+  .fav:active { transform: scale(.95); }
+  .fav.drag { opacity: .4; } .fav.over { box-shadow: inset 0 1px 0 rgba(255,255,255,.1), 0 0 0 1px #8a8a8a; }
+  .fav b { width: 28px; height: 28px; border-radius: 999px; background: linear-gradient(180deg, #fff, #dcdcdc); color: #000; display: flex;
+    align-items: center; justify-content: center; font-size: 12px; flex: none; }
+  .fav span { max-width: 160px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fav i { width: 22px; height: 22px; border-radius: 999px; display: flex; align-items: center; justify-content: center; color: #7a7a7a; opacity: 0;
+    font-style: normal; transition: opacity .12s; }
+  .fav:hover i { opacity: 1; } .fav i:hover { background: #333; color: #fff; }
+  .plus { width: 38px; height: 38px; border-radius: 999px; border: 1px dashed #4a4a4a; background: transparent; color: #cfcfcf; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; }
+  .plus:hover { border-color: #8a8a8a; color: #fff; }
+  .box { width: 100%; max-width: 400px; box-sizing: border-box; background: #141414; border: 1px solid #2c2c2c; border-radius: 20px; padding: 14px; }
+  .box h2 { font-size: 14px; font-weight: 600; margin: 0 0 10px; }
+  .box input { width: 100%; box-sizing: border-box; height: 38px; padding: 0 12px; margin-bottom: 8px; background: #0a0a0a; border: 1px solid #2a2a2a;
+    border-radius: 12px; color: #f2f2f2; font: inherit; font-size: 14px; outline: none; }
+  .box input:focus { border-color: #4a4a4a; }
+  .box .err { color: #e8a0a0; font-size: 12.5px; min-height: 16px; }
+  .box .row { display: flex; gap: 8px; margin-top: 6px; }
+  .box button { flex: 1; height: 36px; border-radius: 12px; font: inherit; font-size: 13.5px; cursor: pointer; }
+  .box .ok { background: #f2f2f2; color: #0a0a0a; border: 0; } .box .ok:hover { background: #d9d9d9; }
+  .box .no { background: transparent; color: #f2f2f2; border: 1px solid #4a4a4a; } .box .no:hover { background: #1f1f1f; }
+  .quick { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+  .quick button { display: flex; align-items: center; gap: 8px; padding: 9px 14px; border-radius: 14px; background: #111; border: 1px solid #222;
+    color: #f2f2f2; font: inherit; font-size: 13.5px; cursor: pointer; transition: transform .28s cubic-bezier(.34,1.7,.5,1), background .15s; }
+  .quick button:hover { background: #181818; } .quick button:active { transform: scale(.95); }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
@@ -40,7 +71,20 @@
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#9a9a9a" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
     <input id="q" type="text" spellcheck="false" autocomplete="off" autofocus>
   </label>
+  <div class="favs" id="favs"></div>
+  <form class="box" id="box" hidden>
+    <h2 id="boxTitle"></h2>
+    <input id="fTitle" maxlength="40">
+    <input id="fUrl" spellcheck="false">
+    <div class="err" id="fErr"></div>
+    <div class="row"><button type="button" class="no" id="fNo"></button><button type="submit" class="ok" id="fOk"></button></div>
+  </form>
   <div class="tiles" id="tiles"></div>
+  <div class="quick">
+    <button id="qBookmarks"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12v18l-6-4-6 4z"/></svg><span></span></button>
+    <button id="qHistory"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg><span></span></button>
+    <button id="qDownloads"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span></span></button>
+  </div>
   <p id="engine"></p>
 </main>
 <script>
@@ -48,20 +92,101 @@
   const STATE = __ATOM_STATE__;
   const ENGINE = STATE.engine;
   const DICT = {
-    ru: { q: 'Поиск или адрес сайта', engine: 'Поиск: ' },
-    uk: { q: 'Пошук або адреса сайту', engine: 'Пошук: ' },
-    en: { q: 'Search or enter address', engine: 'Search: ' }
+    ru: { q: 'Поиск или адрес сайта', engine: 'Поиск: ', add: 'Добавить в избранное', edit: 'Изменить', title: 'Название, например Почта', url: 'Адрес, например github.com',
+          bad: 'Введи адрес сайта, например github.com', ok: 'Добавить', save: 'Сохранить', no: 'Отмена', remove: 'Убрать из избранного', hint: 'Правый клик — изменить, перетащи — поменять порядок',
+          bookmarks: 'Закладки', history: 'История', downloads: 'Загрузки' },
+    uk: { q: 'Пошук або адреса сайту', engine: 'Пошук: ', add: 'Додати в обране', edit: 'Змінити', title: 'Назва, наприклад Пошта', url: 'Адреса, наприклад github.com',
+          bad: 'Введи адресу сайту, наприклад github.com', ok: 'Додати', save: 'Зберегти', no: 'Скасувати', remove: 'Прибрати з обраного', hint: 'Правий клік — змінити, перетягни — змінити порядок',
+          bookmarks: 'Закладки', history: 'Історія', downloads: 'Завантаження' },
+    en: { q: 'Search or enter address', engine: 'Search: ', add: 'Add to favorites', edit: 'Edit', title: 'Name, e.g. Mail', url: 'Address, e.g. github.com',
+          bad: 'Enter a site address, e.g. github.com', ok: 'Add', save: 'Save', no: 'Cancel', remove: 'Remove from favorites', hint: 'Right-click to edit, drag to reorder',
+          bookmarks: 'Bookmarks', history: 'History', downloads: 'Downloads' }
   };
   const L = DICT[('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2)] || DICT.en;
-  const q = document.getElementById('q');
+  const send = (cmd, arg) => window.ipc.postMessage(TOKEN + '|' + cmd + '|' + (arg === undefined ? '' : (typeof arg === 'string' ? arg : JSON.stringify(arg))));
+  const $ = (id) => document.getElementById(id);
+  const q = $('q');
   q.placeholder = L.q;
-  document.getElementById('engine').textContent = L.engine + ENGINE;
+  $('engine').textContent = L.engine + ENGINE;
   const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (_) { return u; } };
   for (const t of STATE.tiles) {
     const a = document.createElement('a'); a.className = 'tile'; a.href = t.url; a.title = t.url;
     const b = document.createElement('b'); b.textContent = (host(t.url)[0] || '?').toUpperCase();
     const s = document.createElement('span'); s.textContent = t.title || host(t.url);
-    a.append(b, s); document.getElementById('tiles').appendChild(a);
+    a.append(b, s); $('tiles').appendChild(a);
+  }
+
+  // ── избранное ──
+  const favs = STATE.favs || [];
+  // То же правило, что в atom-core (favorites::normalize): только обычные сайты.
+  const normalize = (input) => {
+    const s = input.trim();
+    if (!s || /\s/.test(s)) return null;
+    let url;
+    if (/^https?:\/\//i.test(s)) url = s;
+    else if (s.includes('://') || /^(javascript|data):/i.test(s)) return null;
+    else url = 'https://' + s;
+    const h = url.split('://')[1].split(/[/?#]/)[0];
+    return (h.includes('.') || h.startsWith('localhost')) ? url : null;
+  };
+  let editing = -1, dragFrom = -1;
+  const render = () => {
+    const box = $('favs'); box.textContent = '';
+    favs.forEach((f, i) => {
+      const a = document.createElement('a'); a.className = 'fav'; a.href = f.url; a.title = f.url + '\n' + L.hint; a.draggable = true;
+      const b = document.createElement('b'); b.textContent = (f.title[0] || host(f.url)[0] || '?').toUpperCase();
+      const s = document.createElement('span'); s.textContent = f.title;
+      const x = document.createElement('i'); x.textContent = '\u2715'; x.title = L.remove; x.setAttribute('aria-label', L.remove);
+      x.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); favs.splice(i, 1); send('fav_remove', { index: i }); render(); });
+      a.addEventListener('contextmenu', (e) => { e.preventDefault(); open(i); });
+      a.addEventListener('dragstart', (e) => { dragFrom = i; a.classList.add('drag'); e.dataTransfer.effectAllowed = 'move'; });
+      a.addEventListener('dragend', () => { a.classList.remove('drag'); dragFrom = -1; });
+      a.addEventListener('dragover', (e) => { if (dragFrom >= 0) { e.preventDefault(); a.classList.add('over'); } });
+      a.addEventListener('dragleave', () => a.classList.remove('over'));
+      a.addEventListener('drop', (e) => {
+        e.preventDefault(); a.classList.remove('over');
+        if (dragFrom < 0 || dragFrom === i) return;
+        const [m] = favs.splice(dragFrom, 1); favs.splice(i, 0, m);
+        send('fav_move', { from: dragFrom, to: i }); dragFrom = -1; render();
+      });
+      a.append(b, s, x); box.appendChild(a);
+    });
+    if (favs.length < (STATE.fav_max || 24)) {
+      const p = document.createElement('button'); p.className = 'plus'; p.title = L.add; p.setAttribute('aria-label', L.add);
+      p.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
+      p.addEventListener('click', () => open(-1));
+      box.appendChild(p);
+    }
+  };
+  const open = (i) => {
+    editing = i;
+    $('boxTitle').textContent = i < 0 ? L.add : L.edit;
+    $('fOk').textContent = i < 0 ? L.ok : L.save;
+    $('fTitle').value = i < 0 ? '' : favs[i].title;
+    $('fUrl').value = i < 0 ? '' : favs[i].url;
+    $('fErr').textContent = '';
+    $('box').hidden = false; $('fTitle').focus();
+  };
+  const close = () => { $('box').hidden = true; editing = -1; };
+  $('fTitle').placeholder = L.title; $('fUrl').placeholder = L.url; $('fNo').textContent = L.no;
+  $('fNo').addEventListener('click', close);
+  ['fTitle', 'fUrl'].forEach((id) => $(id).addEventListener('input', () => { $('fErr').textContent = ''; }));
+  $('box').addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  $('box').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const url = normalize($('fUrl').value);
+    if (!url) { $('fErr').textContent = L.bad; $('fUrl').focus(); return; }
+    const title = $('fTitle').value.trim() || host(url);
+    if (editing < 0) { favs.push({ title, url }); send('fav_add', { title, url }); }
+    else { favs[editing] = { title, url }; send('fav_edit', { index: editing, title, url }); }
+    close(); render();
+  });
+  render();
+
+  // ── быстрые кнопки ──
+  for (const [id, cmd, key] of [['qBookmarks', 'open_bookmarks', 'bookmarks'], ['qHistory', 'open_history', 'history'], ['qDownloads', 'open_downloads', 'downloads']]) {
+    $(id).querySelector('span').textContent = L[key];
+    $(id).addEventListener('click', () => send(cmd));
   }
   document.title = 'Atom';
   q.addEventListener('keydown', (e) => {

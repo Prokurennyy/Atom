@@ -66,6 +66,7 @@ pub struct Shared {
     pub settings: RwLock<Settings>,
     pub history: Mutex<History>,
     pub bookmarks: Mutex<Bookmarks>,
+    pub favorites: Mutex<atom_core::favorites::Favorites>,
     pub downloads: Mutex<Vec<Download>>,
     /// Движок блокировки рекламы. `None` — модуль выключен или списки ещё грузятся.
     pub blocker: RwLock<Option<Arc<Blocker>>>,
@@ -196,7 +197,8 @@ pub fn serve(req: &Request<Vec<u8>>, token: &str, shared: &Shared) -> Response<C
                 .lock()
                 .map(|b| b.items().iter().rev().take(8).map(|b| serde_json::json!({"url": b.url, "title": b.title})).collect())
                 .unwrap_or_default();
-            page(START_HTML, serde_json::json!({ "engine": engine_name(s.engine()), "tiles": tiles }))
+            let favs: Vec<_> = shared.favorites.lock().map(|f| f.items().to_vec()).unwrap_or_default();
+            page(START_HTML, serde_json::json!({ "engine": engine_name(s.engine()), "tiles": tiles, "favs": favs, "fav_max": atom_core::favorites::MAX }))
         }
         "/welcome" => WELCOME_HTML.to_string(),
         "/settings" => page(

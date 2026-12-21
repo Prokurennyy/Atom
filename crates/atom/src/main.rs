@@ -296,6 +296,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let shared = Arc::new(Shared {
         history: Mutex::new(History::open(&dir.join("history.jsonl"), settings.history_days, store::now())),
         bookmarks: Mutex::new(Bookmarks::open(&dir.join("bookmarks.json"))),
+        favorites: Mutex::new(atom_core::favorites::Favorites::open(&dir.join("favorites.json"))),
         downloads: Mutex::new(Vec::new()),
         settings: RwLock::new(settings.clone()),
         blocker: RwLock::new(None),
@@ -703,6 +704,43 @@ impl App {
             "menu" => self.toggle_popup(PopupKind::Menu),
             "popup_close" => self.close_popup(),
             "mem_ready" => self.poll_memory(),
+            // Избранное стартовой страницы: только со страниц Atom во вкладках.
+            "fav_add" | "fav_edit" | "fav_remove" | "fav_move" if matches!(from, Source::Tab(_)) => {
+                let v: serde_json::Value = serde_json::from_str(arg).unwrap_or_default();
+                let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|x| x as usize);
+                let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if let Ok(mut f) = self.shared.favorites.lock() {
+                    match cmd {
+                        "fav_add" => {
+                            f.add(&s("title"), &s("url"));
+                        }
+                        "fav_edit" => {
+                            if let Some(i) = n("index") {
+                                f.edit(i, &s("title"), &s("url"));
+                            }
+                        }
+                        "fav_remove" => {
+                            if let Some(i) = n("index") {
+                                f.remove(i);
+                            }
+                        }
+                        _ => {
+                            if let (Some(a), Some(b)) = (n("from"), n("to")) {
+                                f.move_to(a, b);
+                            }
+                        }
+                    }
+                }
+                // Другие открытые стартовые страницы — обновить; своя страница уже показала изменение.
+                let sender = if let Source::Tab(id) = from { id } else { 0 };
+                for t in &self.tabs {
+                    if t.id != sender && (t.url == pages::START_URL || t.url.starts_with(&format!("{}?", pages::START_URL))) {
+                        if let Some(v) = &t.view {
+                            let _ = v.reload();
+                        }
+                    }
+                }
+            }
             "open_history" => self.open_internal(pages::HISTORY_URL),
             "open_bookmarks" => self.open_internal(pages::BOOKMARKS_URL),
             "open_downloads" => {
