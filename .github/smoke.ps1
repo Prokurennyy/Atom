@@ -342,13 +342,13 @@ public static class Fg { [DllImport("user32.dll")] public static extern bool Set
       $page = 'http://127.0.0.1:8123/perm.html'
       function Run-Perm($prof, $mode, $urls, $secs) {
         $p = Start-Atom $prof $mode $urls
-        Watch $p $secs 'perms'
+        Watch $p $secs 'perms' | Write-Host
         $p.CloseMainWindow() | Out-Null; Start-Sleep 3; if (-not $p.HasExited) { $p.Kill() }
         $log = Join-Path $prof 'test.log'
-        $lines = Get-Content -ErrorAction SilentlyContinue $log | Where-Object { $_ -match '^(perm|title)' }
+        $lines = @(Get-Content -ErrorAction SilentlyContinue $log | Where-Object { $_ -notmatch '^(nav|blocked) ' })
         Remove-Item -ErrorAction SilentlyContinue $log
-        $lines | ForEach-Object { "[perms] $mode log: $_" }
-        ,$lines
+        foreach ($x in $lines) { Write-Host "[perms] $mode log: $x" }
+        return ,$lines
       }
       # 1. Запретить с запоминанием.
       $deny = New-Profile 'perm-deny'

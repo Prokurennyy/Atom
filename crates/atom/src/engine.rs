@@ -425,6 +425,9 @@ mod imp {
                         let Some(op) = op else { return Ok(()) };
                         let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
                         op.State(&mut state)?;
+                        let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                        let _ = op.InterruptReason(&mut reason);
+                        crate::testhooks::log(&format!("download-state state={} reason={}", state.0, reason.0));
                         if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
                             let ok = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
                             let mut p = PWSTR::null();
