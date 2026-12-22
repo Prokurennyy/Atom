@@ -2,8 +2,28 @@
 
 /// Параметры, которые только следят за переходом и ничего не дают странице.
 const TRACKING: &[&str] = &[
-    "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "ysclid", "igshid", "mc_cid", "mc_eid",
-    "_hsenc", "_hsmi", "mkt_tok", "twclid", "ttclid", "li_fat_id", "epik", "s_cid", "_openstat", "srsltid", "__s",
+    "fbclid",
+    "gclid",
+    "dclid",
+    "gbraid",
+    "wbraid",
+    "msclkid",
+    "yclid",
+    "ysclid",
+    "igshid",
+    "mc_cid",
+    "mc_eid",
+    "_hsenc",
+    "_hsmi",
+    "mkt_tok",
+    "twclid",
+    "ttclid",
+    "li_fat_id",
+    "epik",
+    "s_cid",
+    "_openstat",
+    "srsltid",
+    "__s",
 ];
 
 fn is_tracking(name: &str) -> bool {
@@ -21,10 +41,7 @@ pub fn clean_url(url: &str) -> Option<String> {
         None => (url, None),
     };
     let (base, query) = rest.split_once('?')?;
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|p| !p.is_empty() && !is_tracking(p.split('=').next().unwrap_or(p)))
-        .collect();
+    let kept: Vec<&str> = query.split('&').filter(|p| !p.is_empty() && !is_tracking(p.split('=').next().unwrap_or(p))).collect();
     if kept.len() == query.split('&').filter(|p| !p.is_empty()).count() {
         return None;
     }
@@ -71,10 +88,7 @@ mod tests {
 
     #[test]
     fn cleans_tracking_params() {
-        assert_eq!(
-            clean_url("https://site.com/a?utm_source=x&id=5&fbclid=abc#top").as_deref(),
-            Some("https://site.com/a?id=5#top")
-        );
+        assert_eq!(clean_url("https://site.com/a?utm_source=x&id=5&fbclid=abc#top").as_deref(), Some("https://site.com/a?id=5#top"));
         assert_eq!(clean_url("https://site.com/a?utm_medium=x&UTM_campaign=y").as_deref(), Some("https://site.com/a"));
         assert_eq!(clean_url("https://site.com/a?id=5&q=utm_source"), None);
         assert_eq!(clean_url("https://site.com/a"), None);

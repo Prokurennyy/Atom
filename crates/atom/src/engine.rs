@@ -46,14 +46,14 @@ pub enum Clear {
 mod imp {
     use super::{Clear, Proc, ProcKind, ScriptSlot};
     use crate::memory;
-    use webview2_com::{
-        take_pwstr, AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler, ClearBrowsingDataCompletedHandler,
-        GetProcessExtendedInfosCompletedHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler, NewWindowRequestedEventHandler, DownloadStartingEventHandler,
-        BytesReceivedChangedEventHandler, StateChangedEventHandler,
-        TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
-    };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+    use webview2_com::{
+        take_pwstr, AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
+        ClearBrowsingDataCompletedHandler, DownloadStartingEventHandler, GetProcessExtendedInfosCompletedHandler, Microsoft::Web::WebView2::Win32::*,
+        NavigationCompletedEventHandler, NewWindowRequestedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
+        WebResourceRequestedEventHandler,
+    };
     use windows::Win32::System::Com::IStream;
     use windows_core::{w, Interface, BOOL, HSTRING, PWSTR};
 
@@ -429,12 +429,7 @@ mod imp {
     /// То же с уровнем обхода кадров (для поиска причины сбоя):
     /// 0 — без кадров, 1 — только перебор списка, 2 — номер каждого кадра, 3 — до главного кадра.
     pub fn processes_opts(view: &WebView, walk: u8, on_done: impl FnOnce(Vec<Proc>) + 'static) {
-        let env = unsafe {
-            view.webview()
-                .cast::<ICoreWebView2_2>()
-                .and_then(|c| c.Environment())
-                .and_then(|e| e.cast::<ICoreWebView2Environment13>())
-        };
+        let env = unsafe { view.webview().cast::<ICoreWebView2_2>().and_then(|c| c.Environment()).and_then(|e| e.cast::<ICoreWebView2Environment13>()) };
         let Ok(env) = env else { return };
         let handler = GetProcessExtendedInfosCompletedHandler::create(Box::new(move |_, collection| {
             let mut out: Vec<Proc> = Vec::new();

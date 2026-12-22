@@ -39,10 +39,7 @@ pub fn spawn_check(manual: bool, on_done: impl FnOnce(Option<u64>, Option<Found>
 }
 
 pub fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
 }
 
 fn check() -> Result<Option<Found>, String> {
@@ -80,19 +77,13 @@ pub fn install(installer: &PathBuf) -> std::io::Result<()> {
 
 /// Atom поставлен установщиком: рядом с exe лежит программа удаления Inno Setup.
 fn is_installed() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("unins000.exe").exists()))
-        .unwrap_or(false)
+    std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("unins000.exe").exists())).unwrap_or(false)
 }
 
 /// Установлен для всех пользователей (в Program Files).
 fn is_all_users() -> bool {
     let exe = std::env::current_exe().unwrap_or_default().to_string_lossy().to_lowercase();
-    ["ProgramFiles", "ProgramW6432"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .any(|dir| exe.starts_with(&dir.to_string_lossy().to_lowercase()))
+    ["ProgramFiles", "ProgramW6432"].iter().filter_map(std::env::var_os).any(|dir| exe.starts_with(&dir.to_string_lossy().to_lowercase()))
 }
 
 /// Запрос через системный `curl.exe` (по полному пути — чтобы не подменили через PATH).

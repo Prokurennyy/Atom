@@ -14,8 +14,8 @@ use atom_core::{
 use serde::Serialize;
 use std::{
     borrow::Cow,
-    hash::{BuildHasher, Hasher},
     collections::HashSet,
+    hash::{BuildHasher, Hasher},
     sync::{Arc, Mutex, OnceLock, RwLock},
 };
 use wry::http::{header, Request, Response, StatusCode};
@@ -246,12 +246,7 @@ pub fn serve(req: &Request<Vec<u8>>, token: &str, shared: &Shared) -> Response<C
             let visits: Vec<_> = shared
                 .history
                 .lock()
-                .map(|h| {
-                    h.recent(5000)
-                        .into_iter()
-                        .map(|v| serde_json::json!({"id": v.id, "url": v.url, "title": v.title, "time": v.time}))
-                        .collect()
-                })
+                .map(|h| h.recent(5000).into_iter().map(|v| serde_json::json!({"id": v.id, "url": v.url, "title": v.title, "time": v.time})).collect())
                 .unwrap_or_default();
             page(HISTORY_HTML, serde_json::json!({ "visits": visits }))
         }
@@ -301,12 +296,7 @@ pub fn display_url(url: &str) -> &str {
 /// Случайный токен на один запуск: время + случайное зерно хешера из std.
 pub fn new_token() -> String {
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default(),
-    );
+    hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default());
     let a = hasher.finish();
     hasher.write_u64(a);
     format!("{:016x}{:016x}", a, hasher.finish())

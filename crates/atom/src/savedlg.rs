@@ -12,8 +12,8 @@ pub fn ask(owner: isize, suggested: &Path, all_files: &str) -> Option<PathBuf> {
             Foundation::HWND,
             System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
             UI::Shell::{
-                Common::COMDLG_FILTERSPEC, FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM,
-                FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH,
+                Common::COMDLG_FILTERSPEC, FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+                SIGDN_FILESYSPATH,
             },
         },
     };

@@ -248,7 +248,20 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for k in [Key::NewTab, Key::Close, Key::Next, Key::Prev, Key::Reopen, Key::Tab(1), Key::Focus, Key::Home, Key::History, Key::Downloads, Key::Bookmark, Key::Bookmarks] {
+        for k in [
+            Key::NewTab,
+            Key::Close,
+            Key::Next,
+            Key::Prev,
+            Key::Reopen,
+            Key::Tab(1),
+            Key::Focus,
+            Key::Home,
+            Key::History,
+            Key::Downloads,
+            Key::Bookmark,
+            Key::Bookmarks,
+        ] {
             assert_eq!(Key::from_name(&k.name()), Some(k));
         }
     }

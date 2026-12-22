@@ -106,15 +106,8 @@ pub struct Settings {
 }
 
 /// Мессенджеры: в фоне должны получать сообщения, поэтому по умолчанию не засыпают.
-pub const DEFAULT_KEEP_AWAKE: &[&str] = &[
-    "discord.com",
-    "web.telegram.org",
-    "web.whatsapp.com",
-    "app.slack.com",
-    "messenger.com",
-    "teams.microsoft.com",
-    "teams.live.com",
-];
+pub const DEFAULT_KEEP_AWAKE: &[&str] =
+    &["discord.com", "web.telegram.org", "web.whatsapp.com", "app.slack.com", "messenger.com", "teams.microsoft.com", "teams.live.com"];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -226,11 +219,7 @@ impl Settings {
         if let Some(dir) = std::env::var_os("ATOM_DATA_DIR").filter(|d| !d.is_empty()) {
             return PathBuf::from(dir);
         }
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Atom")
+        std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA")).map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Atom")
     }
 
     pub fn path() -> PathBuf {
@@ -239,10 +228,7 @@ impl Settings {
 
     /// Читает настройки. Нет файла или он испорчен — настройки по умолчанию.
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        std::fs::read_to_string(Self::path()).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
     /// Сохраняет атомарно: пишем во временный файл и подменяем. Если Atom упадёт

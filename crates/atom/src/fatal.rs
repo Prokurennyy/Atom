@@ -15,10 +15,7 @@ pub fn install_panic_hook() {
         let log = Settings::dir().join("crash.log");
         let _ = std::fs::create_dir_all(Settings::dir());
         let _ = std::fs::write(&log, &text);
-        message_box(&format!(
-            "Atom неожиданно закрылся.\n\n{text}\n\nПодробности сохранены в:\n{}",
-            log.display()
-        ));
+        message_box(&format!("Atom неожиданно закрылся.\n\n{text}\n\nПодробности сохранены в:\n{}", log.display()));
     }));
 }
 

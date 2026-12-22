@@ -22,9 +22,7 @@ pub fn resolve(input: &str, engine: SearchEngine) -> Option<String> {
 /// Уже полный адрес: `https://…`, `http://…`, `file:…`, `about:…`.
 fn has_scheme(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    ["http://", "https://", "file:", "about:", "view-source:"]
-        .iter()
-        .any(|p| lower.starts_with(p))
+    ["http://", "https://", "file:", "about:", "view-source:"].iter().any(|p| lower.starts_with(p))
 }
 
 /// Похоже на адрес сайта: без пробелов и с доменом вида `name.tld`,
@@ -34,9 +32,8 @@ fn looks_like_address(text: &str) -> bool {
         return false;
     }
     let host_port = text.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host_port.rsplit_once(':').map_or(host_port, |(h, port)| {
-        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) { h } else { host_port }
-    });
+    let host =
+        host_port.rsplit_once(':').map_or(host_port, |(h, port)| if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) { h } else { host_port });
     if host.eq_ignore_ascii_case("localhost") || is_ipv4(host) {
         return true;
     }
@@ -66,8 +63,7 @@ fn is_local(text: &str) -> bool {
         return false;
     }
     let o: Vec<u8> = host.split('.').filter_map(|p| p.parse().ok()).collect();
-    matches!(o.as_slice(), [127, ..] | [10, ..] | [192, 168, ..] | [169, 254, ..])
-        || matches!(o.as_slice(), [172, b, ..] if (16..=31).contains(b))
+    matches!(o.as_slice(), [127, ..] | [10, ..] | [192, 168, ..] | [169, 254, ..]) || matches!(o.as_slice(), [172, b, ..] if (16..=31).contains(b))
 }
 
 /// Кодирует запрос для адреса: пробел → `+`, всё кроме букв/цифр/`-_.~` → `%XX` (UTF-8).

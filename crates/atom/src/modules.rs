@@ -169,7 +169,11 @@ pub fn page_script(s: &Settings, lang: &str, user_scripts: &str) -> String {
             "ru" => "Загрузить",
             _ => "",
         };
-        let load = if load.is_empty() { "(navigator.language || '').startsWith('uk') ? 'Завантажити' : (navigator.language || '').startsWith('ru') ? 'Загрузить' : 'Load'".to_string() } else { format!("'{load}'") };
+        let load = if load.is_empty() {
+            "(navigator.language || '').startsWith('uk') ? 'Завантажити' : (navigator.language || '').startsWith('ru') ? 'Загрузить' : 'Load'".to_string()
+        } else {
+            format!("'{load}'")
+        };
         body.push_str(&format!("\n  const LOAD = {load};"));
         body.push_str(CLICK_TO_LOAD);
     }

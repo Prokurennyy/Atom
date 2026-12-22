@@ -44,7 +44,13 @@ pub fn get() -> &'static Hooks {
             crash_at_start: has("crash-at-start"),
             url: std::env::var("ATOM_TEST_URL").unwrap_or_else(|_| "about:blank".into()),
             typing: has("typing"),
-            confirm: if has("confirm-save") { Some(true) } else if has("confirm-cancel") { Some(false) } else { None },
+            confirm: if has("confirm-save") {
+                Some(true)
+            } else if has("confirm-cancel") {
+                Some(false)
+            } else {
+                None
+            },
         }
     })
 }

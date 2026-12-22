@@ -74,11 +74,7 @@ pub fn suggest(query: &str, bookmarks: &[Bookmark], visits: &[Visit], now: u64, 
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, url, c)| Suggestion { url: url.to_string(), title: c.title.to_string(), bookmark: c.bookmark })
-        .collect()
+    scored.into_iter().take(limit).map(|(_, url, c)| Suggestion { url: url.to_string(), title: c.title.to_string(), bookmark: c.bookmark }).collect()
 }
 
 #[cfg(test)]

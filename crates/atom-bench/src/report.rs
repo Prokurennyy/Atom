@@ -87,10 +87,7 @@ pub fn summarize(runs: &[Run]) -> Vec<Row> {
 }
 
 pub fn console_table(rows: &[Row]) -> String {
-    let mut out = format!(
-        "{:<24} {:<16} {:>10} {:>9} {:>10} {:>9} {:>6}\n",
-        "Браузер", "Сценарий", "Экран, МБ", "Экран, %", "Фон, МБ", "Фон, %", "Проц."
-    );
+    let mut out = format!("{:<24} {:<16} {:>10} {:>9} {:>10} {:>9} {:>6}\n", "Браузер", "Сценарий", "Экран, МБ", "Экран, %", "Фон, МБ", "Фон, %", "Проц.");
     for r in rows {
         out.push_str(&format!(
             "{:<24} {:<16} {:>10} {:>9.2} {:>10} {:>9.2} {:>6}\n",
@@ -108,10 +105,7 @@ pub fn console_table(rows: &[Row]) -> String {
 
 pub fn markdown(rows: &[Row], runs: &[Run], system: &str, rounds: usize, quick: bool) -> String {
     let mut md = String::from("# atom-bench: Atom против Chrome и Brave\n\n");
-    md.push_str(&format!(
-        "Компьютер: {system}. Прогонов на каждый случай: {rounds}{}. В таблице — медиана.\n\n",
-        if quick { ", быстрый режим" } else { "" }
-    ));
+    md.push_str(&format!("Компьютер: {system}. Прогонов на каждый случай: {rounds}{}. В таблице — медиана.\n\n", if quick { ", быстрый режим" } else { "" }));
     md.push_str("«Экран» — окно открыто, страницы загружены. «Фон» — окно свёрнуто. Память — частный рабочий набор всех процессов браузера (как в Диспетчере задач). Процессор — средняя загрузка за фазу, в % от всего процессора.\n\n");
     let mut scenarios: Vec<&str> = Vec::new();
     for r in rows {

@@ -52,13 +52,7 @@ enum Kind {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let quick = args.iter().any(|a| a == "--quick");
-    let rounds = args
-        .iter()
-        .position(|a| a == "--rounds")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|n| n.parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, 10);
+    let rounds = args.iter().position(|a| a == "--rounds").and_then(|i| args.get(i + 1)).and_then(|n| n.parse::<usize>().ok()).unwrap_or(1).clamp(1, 10);
     let timing = if quick {
         Timing { load: Duration::from_secs(15), front: Duration::from_secs(15), back: Duration::from_secs(20) }
     } else {
@@ -189,7 +183,11 @@ mod platform {
             out.push(Browser { name: "Atom".into(), exe: exe.clone(), kind: Kind::Atom { shared_processes: false, efficiency: true } });
             // Для разбора: Atom без режима эффективности (ATOM_BENCH_NOECO=1).
             if std::env::var_os("ATOM_BENCH_NOECO").is_some() {
-                out.push(Browser { name: "Atom (без эконом. Windows)".into(), exe: exe.clone(), kind: Kind::Atom { shared_processes: false, efficiency: false } });
+                out.push(Browser {
+                    name: "Atom (без эконом. Windows)".into(),
+                    exe: exe.clone(),
+                    kind: Kind::Atom { shared_processes: false, efficiency: false },
+                });
             }
             out.push(Browser { name: "Atom (общие процессы)".into(), exe, kind: Kind::Atom { shared_processes: true, efficiency: true } });
         }
@@ -237,8 +235,7 @@ mod platform {
                 cmd.env("ATOM_DATA_DIR", profile);
             }
             Kind::Chromium => {
-                cmd.arg(format!("--user-data-dir={}", profile.display()))
-                    .args(["--no-first-run", "--no-default-browser-check", "--new-window"]);
+                cmd.arg(format!("--user-data-dir={}", profile.display())).args(["--no-first-run", "--no-default-browser-check", "--new-window"]);
             }
         }
         cmd.args(urls);

@@ -17,18 +17,18 @@ mod fatal;
 mod memory;
 mod modules;
 mod pages;
-mod savedlg;
 mod power;
+mod savedlg;
 mod testhooks;
 mod updater;
 
 use atom_core::{
     bookmarks::Bookmarks,
     filters::{self, Blocker},
+    history::History,
     ipc::{self, Key, PendingKey, RateLimit, Signal},
     launch::{self, Launch},
     navigation::{self, Nav},
-    history::History,
     omnibox,
     session::{SavedTab, SavedWindow, Session},
     settings::{SearchEngine, Settings},
@@ -80,7 +80,11 @@ enum Source {
 
 /// События от веб-панелей и фоновых потоков в главный цикл.
 enum UserEvent {
-    Message { from: Source, trusted: bool, text: String },
+    Message {
+        from: Source,
+        trusted: bool,
+        text: String,
+    },
     PageLoaded(u64),
     Title(u64, String),
     /// Сайт хочет открыть новое окно — открываем вкладку.
@@ -315,10 +319,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = pages::STARTED_ARGS.set(browser_args.clone());
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let mut builder = WindowBuilder::new()
-        .with_title("Atom")
-        .with_window_icon(window_icon())
-        .with_min_inner_size(LogicalSize::new(560.0, 360.0));
+    let mut builder = WindowBuilder::new().with_title("Atom").with_window_icon(window_icon()).with_min_inner_size(LogicalSize::new(560.0, 360.0));
     // Окно там же и того же размера, что в прошлый раз — если тот монитор на месте.
     let saved = session.window.filter(|w| {
         w.width >= 400
@@ -329,10 +330,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             })
     });
     builder = match saved {
-        Some(w) => builder
-            .with_inner_size(PhysicalSize::new(w.width, w.height))
-            .with_position(PhysicalPosition::new(w.x, w.y))
-            .with_maximized(w.maximized),
+        Some(w) => builder.with_inner_size(PhysicalSize::new(w.width, w.height)).with_position(PhysicalPosition::new(w.x, w.y)).with_maximized(w.maximized),
         None => builder.with_inner_size(LogicalSize::new(1280.0, 800.0)),
     };
     let window = builder.build(&event_loop)?;
@@ -399,11 +397,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Вкладки: первый запуск — приветствие; иначе прошлый сеанс (все спят, грузится
     // только активная — ленивый запуск); иначе новая вкладка.
     // Адреса из командной строки (Atom как браузер по умолчанию, замеры atom-bench).
-    let cli_urls: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| !a.starts_with("--"))
-        .filter_map(|a| omnibox::resolve(&a, settings.engine()))
-        .collect();
+    let cli_urls: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--")).filter_map(|a| omnibox::resolve(&a, settings.engine())).collect();
     if !cli_urls.is_empty() {
         for (i, url) in cli_urls.iter().enumerate() {
             app.new_tab(url, i == 0, false);
@@ -583,7 +577,8 @@ impl App {
     }
 
     fn control_flow(&self) -> ControlFlow {
-        let mut next: Option<Instant> = self.tabs.iter().filter_map(|t| t.next_check).chain(self.shield_at).chain(self.suggest_close_at).chain(self.launch_ok_at).min();
+        let mut next: Option<Instant> =
+            self.tabs.iter().filter_map(|t| t.next_check).chain(self.shield_at).chain(self.suggest_close_at).chain(self.launch_ok_at).min();
         if self.mem_counter_on() && !self.hidden {
             next = Some(next.map_or(self.next_mem_poll, |n| n.min(self.next_mem_poll)));
         }
@@ -1324,15 +1319,12 @@ impl App {
 
     /// Адресная строка и звезда показывают то, что на самом деле открыто в движке.
     fn sync_address(&self) {
-        let url = self.active_view().and_then(|v| v.url().ok()).unwrap_or_else(|| {
-            self.tabs.iter().find(|t| t.id == self.active).map(|t| t.url.clone()).unwrap_or_default()
-        });
+        let url = self
+            .active_view()
+            .and_then(|v| v.url().ok())
+            .unwrap_or_else(|| self.tabs.iter().find(|t| t.id == self.active).map(|t| t.url.clone()).unwrap_or_default());
         let shown = pages::display_url(&url);
-        let star = if shown.is_empty() {
-            "null".to_string()
-        } else {
-            self.shared.bookmarks.lock().map(|b| b.contains(&url)).unwrap_or(false).to_string()
-        };
+        let star = if shown.is_empty() { "null".to_string() } else { self.shared.bookmarks.lock().map(|b| b.contains(&url)).unwrap_or(false).to_string() };
         let arg = serde_json::to_string(shown).unwrap_or_else(|_| "\"\"".into());
         let _ = self.bar.evaluate_script(&format!("window.atom && (atom.setAddress({arg}), atom.setStar({star}))"));
     }
@@ -1641,10 +1633,7 @@ impl App {
     fn suggest_bounds(&self) -> Rect {
         let n = self.suggestions.len().max(1) as f64;
         let (x, w) = self.suggest_at;
-        Rect {
-            position: LogicalPosition::new(x.max(0.0), BAR_HEIGHT + 2.0).into(),
-            size: ViewSize::new(w.max(280.0), 14.0 + 48.0 * n).into(),
-        }
+        Rect { position: LogicalPosition::new(x.max(0.0), BAR_HEIGHT + 2.0).into(), size: ViewSize::new(w.max(280.0), 14.0 + 48.0 * n).into() }
     }
 
     fn push_suggest_popup(&self) {
@@ -1828,9 +1817,11 @@ impl App {
     /// `park` — адрес идущей загрузки: панель движка прячется и живёт до её конца
     /// (с панелью закрылась бы и загрузка).
     fn drop_blank_popup(&mut self, tab: u64, park: Option<String>) {
-        let blank = self.tabs.iter().find(|t| t.id == tab).is_some_and(|t| {
-            t.popup_blank && t.view.as_ref().is_none_or(|v| v.url().map(|u| u.is_empty() || u == "about:blank").unwrap_or(true))
-        });
+        let blank = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .is_some_and(|t| t.popup_blank && t.view.as_ref().is_none_or(|v| v.url().map(|u| u.is_empty() || u == "about:blank").unwrap_or(true)));
         if !blank {
             return;
         }
@@ -1906,12 +1897,7 @@ impl App {
     }
 
     fn push_downloads(&self) {
-        let (active, total) = self
-            .shared
-            .downloads
-            .lock()
-            .map(|d| (d.iter().filter(|i| i.state == "progress").count(), d.len()))
-            .unwrap_or((0, 0));
+        let (active, total) = self.shared.downloads.lock().map(|d| (d.iter().filter(|i| i.state == "progress").count(), d.len())).unwrap_or((0, 0));
         let _ = self.bar.evaluate_script(&format!("window.atom && atom.setDownloads({active}, {total})"));
     }
 
@@ -2350,11 +2336,7 @@ fn set_site_theme(_view: &WebView, _dark_mode: &str) {}
 #[cfg(windows)]
 fn windows_options<'a>(builder: WebViewBuilder<'a>, args: &str, theme: Theme) -> WebViewBuilder<'a> {
     use wry::{ScrollBarStyle, WebViewBuilderExtWindows};
-    builder
-        .with_additional_browser_args(args)
-        .with_https_scheme(true)
-        .with_theme(theme)
-        .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
+    builder.with_additional_browser_args(args).with_https_scheme(true).with_theme(theme).with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
 }
 
 #[cfg(not(windows))]
@@ -2384,10 +2366,7 @@ fn bar_bounds(width: f64) -> Rect {
 }
 
 fn content_bounds(width: f64, height: f64) -> Rect {
-    Rect {
-        position: LogicalPosition::new(0.0, BAR_HEIGHT).into(),
-        size: ViewSize::new(width, (height - BAR_HEIGHT).max(0.0)).into(),
-    }
+    Rect { position: LogicalPosition::new(0.0, BAR_HEIGHT).into(), size: ViewSize::new(width, (height - BAR_HEIGHT).max(0.0)).into() }
 }
 
 /// Всплывающее окно под правым краем панели.
@@ -2418,8 +2397,5 @@ fn popup_bounds(width: f64, kind: PopupKind, rows: usize) -> Rect {
         PopupKind::Confirm => (330.0, 268.0),
         PopupKind::Downloads => (350.0, 96.0 + 58.0 * rows.max(1) as f64),
     };
-    Rect {
-        position: LogicalPosition::new((width - w - 12.0).max(0.0), BAR_HEIGHT + 6.0).into(),
-        size: ViewSize::new(w, h).into(),
-    }
+    Rect { position: LogicalPosition::new((width - w - 12.0).max(0.0), BAR_HEIGHT + 6.0).into(), size: ViewSize::new(w, h).into() }
 }
