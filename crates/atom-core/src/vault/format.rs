@@ -188,18 +188,56 @@ fn from_wire_sealed(w: &WireSealed) -> Result<Sealed, VaultError> {
     Ok(Sealed { nonce, ct, rev: w.r })
 }
 
-/// Индекс в JSON. Буфер затирается при уничтожении: в нём логины и заметки.
+/// Сериализуемый вид записи, который только ЗАИМСТВУЕТ сайт, логин и заметку у индекса:
+/// промежуточных копий этих строк при сериализации нет (ревью шага 1, п. 3). Порядок и
+/// имена полей те же, что у [`WireEntry`], — формат файла не меняется (проверено тестом).
+#[derive(Serialize)]
+struct WireIndexOut<'a> {
+    v: u32,
+    entries: Vec<WireEntryOut<'a>>,
+}
+
+#[derive(Serialize)]
+struct WireEntryOut<'a> {
+    /// Идентификатор, nonce и шифротексты в hex — не секреты.
+    id: String,
+    origin: &'a str,
+    username: &'a str,
+    note: &'a str,
+    created: u64,
+    updated: u64,
+    rev: u32,
+    secret: WireSealed,
+    history: Vec<WireSealed>,
+}
+
+/// Считает байты, ничего не храня: размер JSON до записи.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0 += b.len();
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Индекс в JSON. Логины и заметки попадают только в итоговый буфер: он выделен сразу
+/// нужного размера (без перевыделений, которые оставили бы старые куски в памяти) и
+/// затирается при уничтожении.
 pub fn index_to_json(index: &Index) -> Zeroizing<Vec<u8>> {
-    let wire = WireIndex {
+    let wire = WireIndexOut {
         v: 1,
         entries: index
             .entries
             .iter()
-            .map(|e| WireEntry {
+            .map(|e| WireEntryOut {
                 id: crypto::hex(&e.id.0),
-                origin: e.origin.clone(),
-                username: e.username.clone(),
-                note: e.note.clone(),
+                origin: &e.origin,
+                username: &e.username,
+                note: &e.note,
                 created: e.created,
                 updated: e.updated,
                 rev: e.secret_rev,
@@ -208,7 +246,12 @@ pub fn index_to_json(index: &Index) -> Zeroizing<Vec<u8>> {
             })
             .collect(),
     };
-    Zeroizing::new(serde_json::to_vec(&wire).expect("сериализация индекса"))
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, &wire).expect("сериализация индекса");
+    let mut out = Zeroizing::new(Vec::with_capacity(count.0));
+    serde_json::to_writer(&mut *out, &wire).expect("сериализация индекса");
+    debug_assert_eq!(out.len(), out.capacity(), "буфер JSON не перевыделялся");
+    out
 }
 
 /// Разбор индекса со строгой проверкой пределов и уникальности.
@@ -222,7 +265,8 @@ pub fn index_from_json(bytes: &[u8]) -> Result<Index, VaultError> {
     }
     let mut seen = std::collections::HashSet::with_capacity(wire.entries.len());
     let mut entries = Vec::with_capacity(wire.entries.len());
-    for w in &wire.entries {
+    // Строки переносятся из разобранного вида в запись без копирования.
+    for w in wire.entries {
         let id: [u8; 16] = crypto::unhex(&w.id, 16)?.try_into().map_err(|_| VaultError::Format("длина id"))?;
         if !seen.insert(id) {
             return Err(VaultError::Format("повтор id"));
@@ -246,9 +290,9 @@ pub fn index_from_json(bytes: &[u8]) -> Result<Index, VaultError> {
         let history = w.history.iter().map(from_wire_sealed).collect::<Result<Vec<_>, _>>()?;
         entries.push(Entry {
             id: EntryId(id),
-            origin: w.origin.clone(),
-            username: w.username.clone(),
-            note: w.note.clone(),
+            origin: w.origin,
+            username: w.username,
+            note: w.note,
             created: w.created,
             updated: w.updated,
             secret_rev: w.rev,
@@ -339,5 +383,54 @@ mod tests {
         assert!(index_from_json(hist.as_bytes()).is_err(), "длинная история");
         let badhex = format!(r#"{{"v":1,"entries":[{}]}}"#, ent(&"zz".repeat(16), 3, 0));
         assert!(index_from_json(badhex.as_bytes()).is_err(), "не hex");
+    }
+
+    #[test]
+    fn json_without_intermediate_copies_keeps_format() {
+        // Строки с кавычками, обратной косой, управляющими символами и не-ASCII.
+        let sealed = |b: u8| Sealed { nonce: [b; NONCE_LEN], ct: vec![b; 40], rev: 1 };
+        let mut index = Index::default();
+        for (i, (u, n)) in [("al\"ice", "line1\nline2\t\\"), ("пользователь", "заметка \u{1}\u{1f}"), ("", "")].iter().enumerate() {
+            index.entries.push(Entry {
+                id: EntryId([i as u8; 16]),
+                origin: format!("https://{i}.example/\"q\""),
+                username: u.to_string(),
+                note: n.to_string(),
+                created: 1,
+                updated: 2,
+                secret_rev: 1,
+                secret: sealed(i as u8),
+                history: vec![sealed(9)],
+            });
+        }
+        let out = index_to_json(&index);
+        // Буфер не перевыделялся: ёмкость ровно равна длине.
+        assert_eq!(out.len(), out.capacity());
+        // Формат не изменился: побайтно то же, что прежняя сериализация через копии строк.
+        let old = WireIndex {
+            v: 1,
+            entries: index
+                .entries
+                .iter()
+                .map(|e| WireEntry {
+                    id: crypto::hex(&e.id.0),
+                    origin: e.origin.clone(),
+                    username: e.username.clone(),
+                    note: e.note.clone(),
+                    created: e.created,
+                    updated: e.updated,
+                    rev: e.secret_rev,
+                    secret: wire_sealed(&e.secret),
+                    history: e.history.iter().map(wire_sealed).collect(),
+                })
+                .collect(),
+        };
+        assert_eq!(&out[..], &serde_json::to_vec(&old).unwrap()[..]);
+        // И читается обратно без потерь.
+        let back = index_from_json(&out).unwrap();
+        assert_eq!(back.entries.len(), 3);
+        for (a, b) in back.entries.iter().zip(&index.entries) {
+            assert_eq!((&a.origin, &a.username, &a.note, a.secret == b.secret), (&b.origin, &b.username, &b.note, true));
+        }
     }
 }

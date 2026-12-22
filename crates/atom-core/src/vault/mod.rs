@@ -44,6 +44,47 @@ pub enum VaultError {
     NoReadableVault,
     /// Хранилище уже существует (при создании).
     AlreadyExists,
+    /// Записанный файл не прошёл полную проверку после чтения обратно. Файл не принят.
+    Verify(FileProblem),
+    /// Ротация остановлена ДО удаления старых ключей: состояние файла `file` нельзя
+    /// установить достоверно. Ключи и сам файл не тронуты; ротация остаётся незавершённой.
+    RotationBlocked { file: &'static str, problem: FileProblem },
+}
+
+/// Что не так с файлом хранилища. Без данных.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileProblem {
+    /// Заголовок не разбирается: обрезан, испорчен, неверная метка или версия.
+    Header,
+    /// Заголовок цел, но `vault_id` чужой (или повреждён).
+    ForeignVault,
+    /// Заголовок цел, но ключа его эпохи в наборе нет.
+    UnknownEpoch(u32),
+    /// Тег AEAD индекса не сошёлся.
+    Auth,
+    /// Расшифровано, но JSON, версия индекса, пределы или структура записей неверны.
+    Index,
+    /// Индекс верен, но пароль записи не открывается своим ключом записи.
+    Secrets,
+    /// Прочитанное не совпало с записанным, или поля заголовка не те, что ожидались.
+    Mismatch,
+    /// Файл цел, но ещё на старой эпохе (после ротации так быть не должно).
+    StaleEpoch(u32),
+}
+
+impl fmt::Display for FileProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FileProblem::Header => write!(f, "заголовок не разбирается"),
+            FileProblem::ForeignVault => write!(f, "чужой или повреждённый идентификатор хранилища"),
+            FileProblem::UnknownEpoch(e) => write!(f, "нет ключа эпохи {e}"),
+            FileProblem::Auth => write!(f, "тег AEAD не сошёлся"),
+            FileProblem::Index => write!(f, "неверная структура индекса"),
+            FileProblem::Secrets => write!(f, "пароль записи не открывается"),
+            FileProblem::Mismatch => write!(f, "не совпало с записанным"),
+            FileProblem::StaleEpoch(e) => write!(f, "файл на старой эпохе {e}"),
+        }
+    }
 }
 
 impl fmt::Display for VaultError {
@@ -59,6 +100,10 @@ impl fmt::Display for VaultError {
             VaultError::NotFound => write!(f, "запись не найдена"),
             VaultError::NoReadableVault => write!(f, "ни одна версия хранилища не открылась"),
             VaultError::AlreadyExists => write!(f, "хранилище уже существует"),
+            VaultError::Verify(p) => write!(f, "записанный файл не прошёл проверку: {p}"),
+            VaultError::RotationBlocked { file, problem } => {
+                write!(f, "ротация остановлена до удаления старых ключей: {file} — {problem}")
+            }
         }
     }
 }

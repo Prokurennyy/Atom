@@ -10,7 +10,7 @@
 
 use super::crypto::{self, fresh_nonce, secret_aad, RandomSource, VaultKeys, NONCE_LEN};
 use super::format::{self, Entry, EntryId, Header, Index, Sealed, MAX_FILE, MAX_HISTORY, MAX_NOTE, MAX_ORIGIN, MAX_PASSWORD, MAX_USERNAME};
-use super::{Keyring, KeyringStore, RootKey, VaultError};
+use super::{FileProblem, Keyring, KeyringStore, RootKey, VaultError};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -132,8 +132,13 @@ pub struct RotateReport {
     pub to_epoch: u32,
     /// Сколько прошлых версий (`.1`–`.3`) перезапечатано новым ключом.
     pub generations_resealed: usize,
-    /// Эпохи, ключи которых удалены из набора: на них не ссылается ни один файл.
+    /// Эпохи, ключи которых удалены из набора: каждый файл хранилища полностью проверен
+    /// новым ключом, и ни один отложенный (`*.corrupt-N`) файл на них не ссылается.
     pub old_keys_removed: Vec<u32>,
+    /// Старые эпохи, ключи которых оставлены ради отложенных `*.corrupt-N` файлов.
+    pub old_keys_kept: Vec<u32>,
+    /// Отложенные `*.corrupt-N` файлы, из-за которых ключи оставлены.
+    pub kept_for: Vec<String>,
     pub notes: Vec<&'static str>,
 }
 
@@ -178,6 +183,59 @@ pub struct Vault<F: FsOps, R: KeyringStore> {
     known_index_nonces: Vec<[u8; NONCE_LEN]>,
     /// Паузы между повторами (Д18): 100, 300, 1000 мс. В тестах — нули.
     pub retry_delays: [Duration; 3],
+    /// Только в тестах: испортить данные перед записью, чтобы проверить, что проверка
+    /// записанного файла стоит на пути и ловит ошибку.
+    #[cfg(test)]
+    pub(crate) sabotage: Option<(&'static str, Sabotage)>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sabotage {
+    /// Шифротекст пароля первой записи изменён: файл и индекс целы, пароль не открывается.
+    Secret,
+    /// История первой записи длиннее предела: JSON цел, индекс не проходит проверку.
+    HistoryLimit,
+}
+
+/// Единая проверка файла хранилища — для открытия, для только что записанного текущего
+/// файла и для перезапечатанных прошлых версий: заголовок (строго), свой `vault_id`, ключ
+/// эпохи, тег AEAD, JSON, версия индекса, пределы и структура записей (`index_from_json`).
+/// `deep` — ещё и каждый пароль (текущий и история) открывается своим `K_entry` с верным
+/// AAD; так проверяется всё, что записано, и всё, после чего удаляется старый ключ.
+fn check_file(ring: &Keyring, bytes: &[u8], deep: bool) -> Result<(Header, Index), FileProblem> {
+    let header = Header::parse(bytes).map_err(|_| FileProblem::Header)?;
+    if header.vault_id != ring.vault_id {
+        return Err(FileProblem::ForeignVault);
+    }
+    let root = ring.key(header.epoch).ok_or(FileProblem::UnknownEpoch(header.epoch))?;
+    let keys = VaultKeys::derive(root, &ring.vault_id);
+    let (_, pt) = format::decode_file(bytes, &keys).map_err(|e| if e == VaultError::Auth { FileProblem::Auth } else { FileProblem::Header })?;
+    let index = format::index_from_json(&pt).map_err(|_| FileProblem::Index)?;
+    if deep {
+        for e in &index.entries {
+            let k = keys.entry_key(&ring.vault_id, &e.id.0);
+            let slots = std::iter::once((0u8, &e.secret)).chain(e.history.iter().enumerate().map(|(i, s)| (i as u8 + 1, s)));
+            for (slot, s) in slots {
+                let aad = secret_aad(&ring.vault_id, &e.id.0, &e.origin, slot, s.rev);
+                crypto::open(&k, &s.nonce, &s.ct, &aad).map_err(|_| FileProblem::Secrets)?;
+            }
+        }
+    }
+    Ok((header, index))
+}
+
+/// Проверка только что записанного файла: побайтно равен задуманному и проходит полную
+/// проверку `check_file(deep)` с ожидаемыми эпохой и поколением.
+fn verify_written(ring: &Keyring, back: &[u8], file: &[u8], epoch: u32, generation: u64) -> Result<(), FileProblem> {
+    if back != file {
+        return Err(FileProblem::Mismatch);
+    }
+    let (h, _) = check_file(ring, back, true)?;
+    if h.epoch != epoch || h.generation != generation {
+        return Err(FileProblem::Mismatch);
+    }
+    Ok(())
 }
 
 impl<F: FsOps, R: KeyringStore> fmt::Debug for Vault<F, R> {
@@ -262,6 +320,8 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             index: Index::default(),
             known_index_nonces: Vec::new(),
             retry_delays: DEFAULT_DELAYS,
+            #[cfg(test)]
+            sabotage: None,
         };
         v.save()?;
         Ok(v)
@@ -279,17 +339,45 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             Err(VaultError::Io { kind: io::ErrorKind::InvalidData, .. }) => return ReadOutcome::Corrupt,
             Err(e) => return ReadOutcome::Io(e),
         };
-        let header = match Header::parse(&bytes) {
-            Ok(h) if h.vault_id == self.ring.vault_id => h,
-            _ => return ReadOutcome::Corrupt,
-        };
-        let Some(root) = self.ring.key(header.epoch) else { return ReadOutcome::KeyMissing(header.epoch) };
-        let keys = VaultKeys::derive(root, &self.ring.vault_id);
-        let Ok((_, pt)) = format::decode_file(&bytes, &keys) else { return ReadOutcome::Corrupt };
-        match format::index_from_json(&pt) {
-            Ok(index) => ReadOutcome::Ok(header, index),
+        match check_file(&self.ring, &bytes, false) {
+            Ok((header, index)) => ReadOutcome::Ok(header, index),
+            Err(FileProblem::UnknownEpoch(e)) => ReadOutcome::KeyMissing(e),
             Err(_) => ReadOutcome::Corrupt,
         }
+    }
+
+    /// Состояние файла для проверок ротации: `None` — файла нет; иначе итог полной проверки.
+    /// Ошибка чтения — ошибка: по ней нельзя судить, нужен ли старый ключ.
+    fn inspect(&mut self, name: &'static str) -> Result<Option<Result<Header, FileProblem>>, VaultError> {
+        let path = self.path(name);
+        if !self.fs.exists(&path) {
+            return Ok(None);
+        }
+        let delays = self.retry_delays;
+        let bytes = match retry(&mut self.fs, &delays, "ротация: проверка файла", |fs| fs.read(&path, MAX_FILE)) {
+            Ok(b) => b,
+            Err(VaultError::Io { kind: io::ErrorKind::NotFound, .. }) => return Ok(None),
+            Err(VaultError::Io { kind: io::ErrorKind::InvalidData, .. }) => return Ok(Some(Err(FileProblem::Header))),
+            Err(e) => return Err(e),
+        };
+        Ok(Some(check_file(&self.ring, &bytes, true).map(|(h, _)| h)))
+    }
+
+    #[cfg(test)]
+    fn sabotaged(&self, name: &'static str, mut index: Index) -> Index {
+        if let (Some((target, kind)), Some(e)) = (self.sabotage, index.entries.first_mut()) {
+            if target == name {
+                match kind {
+                    Sabotage::Secret => e.secret.ct[0] ^= 1,
+                    Sabotage::HistoryLimit => {
+                        while e.history.len() <= MAX_HISTORY {
+                            e.history.push(e.secret.clone());
+                        }
+                    }
+                }
+            }
+        }
+        index
     }
 
     fn header_nonce(&mut self, name: &str) -> Option<[u8; NONCE_LEN]> {
@@ -363,7 +451,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
 
     /// Записать новый файл с проверкой: 1) временный файл со сбросом на диск; 2) чтение
     /// обратно и расшифровка; 3) сдвиг истории; 4) замена `vault.atv`; 5) `vault.gen`.
-    fn commit_main(&mut self, file: &[u8], keys: &VaultKeys, generation: u64) -> Result<SaveReport, VaultError> {
+    fn commit_main(&mut self, file: &[u8], epoch: u32, generation: u64) -> Result<SaveReport, VaultError> {
         let mut report = SaveReport { generation, ..Default::default() };
         let tmp = self.path(MAIN_TMP);
         let main = self.path(MAIN);
@@ -373,12 +461,12 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             return Err(e);
         }
         let verified = match retry(&mut self.fs, &delays, "чтение vault.atv.tmp", |fs| fs.read(&tmp, MAX_FILE)) {
-            Ok(back) => back == file && format::decode_file(&back, keys).is_ok(),
-            Err(_) => false,
+            Ok(back) => verify_written(&self.ring, &back, file, epoch, generation),
+            Err(_) => Err(FileProblem::Mismatch),
         };
-        if !verified {
+        if let Err(p) = verified {
             let _ = self.fs.remove(&tmp);
-            return Err(VaultError::Format("записанный файл не совпал при проверке"));
+            return Err(VaultError::Verify(p));
         }
         report.backup_copied = self.shift_backups(&mut report.notes);
         // При ошибке здесь проверенный vault.atv.tmp остаётся: при запуске он будет доведён (Д18).
@@ -393,9 +481,14 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
     /// Сохранить текущее состояние как новое поколение.
     pub fn save(&mut self) -> Result<SaveReport, VaultError> {
         let generation = self.generation.checked_add(1).ok_or(VaultError::Limit("поколение"))?;
-        let file = encode(&mut *self.rng, &mut self.known_index_nonces, self.vault_id, &self.index, self.epoch, &self.keys, generation)?;
-        let keys = VaultKeys::derive(self.ring.key(self.epoch).ok_or(VaultError::KeyMissing(self.epoch))?, &self.vault_id);
-        let report = self.commit_main(&file, &keys, generation)?;
+        #[cfg(test)]
+        let sab = self.sabotaged(MAIN, self.index.clone());
+        #[cfg(test)]
+        let index = &sab;
+        #[cfg(not(test))]
+        let index = &self.index;
+        let file = encode(&mut *self.rng, &mut self.known_index_nonces, self.vault_id, index, self.epoch, &self.keys, generation)?;
+        let report = self.commit_main(&file, self.epoch, generation)?;
         self.generation = generation;
         Ok(report)
     }
@@ -418,6 +511,8 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             index: Index::default(),
             known_index_nonces: Vec::new(),
             retry_delays: DEFAULT_DELAYS,
+            #[cfg(test)]
+            sabotage: None,
         };
         let report = v.recover_and_load()?;
         Ok((v, report))
@@ -442,6 +537,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             index: Index::default(),
             known_index_nonces: Vec::new(),
             retry_delays: [Duration::ZERO; 3],
+            sabotage: None,
         };
         let report = v.recover_and_load()?;
         Ok((v, report))
@@ -755,6 +851,9 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         if self.ring.rotating != 0 {
             return self.finish_rotation();
         }
+        // Проверка до шага 1: при неоднозначном файле ротация не начинается вовсе —
+        // новый ключ не создаётся, на диске ничего не меняется.
+        self.preflight()?;
         let new_epoch = self.ring.max_epoch().checked_add(1).ok_or(VaultError::Limit("эпоха"))?;
         let root = RootKey::generate(&mut *self.rng)?;
         let mut ring = self.ring.clone();
@@ -765,6 +864,19 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         self.finish_rotation()
     }
 
+    /// Перед первой записью ротации каждый существующий файл хранилища (`vault.atv`,
+    /// `.1`–`.3`) должен пройти полную проверку. Иначе — `RotationBlocked`: запись нового
+    /// текущего файла сдвинула бы историю (`.2 → .3`, `.1 → .2`, Д13), переименовав или
+    /// перезаписав неоднозначный файл. Здесь ничего не пишется.
+    fn preflight(&mut self) -> Result<(), VaultError> {
+        for name in [MAIN, GENS[0], GENS[1], GENS[2]] {
+            if let Some(Err(problem)) = self.inspect(name)? {
+                return Err(VaultError::RotationBlocked { file: name, problem });
+            }
+        }
+        Ok(())
+    }
+
     /// Шаги 2–5 протокола. Безопасно вызывать повторно: каждый шаг проверяет, сделан ли он.
     fn finish_rotation(&mut self) -> Result<RotateReport, VaultError> {
         let target = self.ring.rotating;
@@ -772,21 +884,29 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         let new_root = self.ring.key(target).ok_or(VaultError::KeyMissing(target))?.clone();
         let delays = self.retry_delays;
 
-        // Шаги 2–3: текущее хранилище на новый ключ (обычная запись с проверкой, Д13).
+        // Шаги 2–3: текущее хранилище на новый ключ (обычная запись с полной проверкой, Д13).
         if self.epoch != target {
+            self.preflight()?;
             let new_keys = VaultKeys::derive(&new_root, &self.vault_id);
             let resealed = reseal_index(&self.index, &self.keys, &new_keys, &self.vault_id, &mut *self.rng)?;
             let generation = self.generation.checked_add(1).ok_or(VaultError::Limit("поколение"))?;
-            let file = encode(&mut *self.rng, &mut self.known_index_nonces, self.vault_id, &resealed, target, &new_keys, generation)?;
-            self.commit_main(&file, &new_keys, generation)?;
+            #[cfg(test)]
+            let to_write = self.sabotaged(MAIN, resealed.clone());
+            #[cfg(not(test))]
+            let to_write = &resealed;
+            #[cfg(test)]
+            let to_write = &to_write;
+            let file = encode(&mut *self.rng, &mut self.known_index_nonces, self.vault_id, to_write, target, &new_keys, generation)?;
+            self.commit_main(&file, target, generation)?;
             self.index = resealed;
             self.keys = new_keys;
             self.epoch = target;
             self.generation = generation;
         }
 
-        // Шаг 4: прошлые версии — каждая отдельно, с проверкой.
-        let mut referenced = vec![target];
+        // Шаг 4: прошлые версии — каждая отдельно, с той же полной проверкой записанного.
+        // Повреждённые и неоднозначные здесь не трогаются (не удаляются, не перезаписываются);
+        // их судьбу решает шаг 5.
         for g in GENS {
             match self.read_file(g) {
                 ReadOutcome::Ok(h, idx) if h.epoch != target => {
@@ -794,42 +914,78 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                     let old_keys = VaultKeys::derive(&old_root, &self.vault_id);
                     let new_keys = VaultKeys::derive(&new_root, &self.vault_id);
                     let resealed = reseal_index(&idx, &old_keys, &new_keys, &self.vault_id, &mut *self.rng)?;
+                    #[cfg(test)]
+                    let resealed = self.sabotaged(g, resealed);
                     let file = encode(&mut *self.rng, &mut self.known_index_nonces, self.vault_id, &resealed, target, &new_keys, h.generation)?;
                     let tmp = self.path(&format!("{g}.tmp"));
                     let dst = self.path(g);
                     retry(&mut self.fs, &delays, "ротация: запись прошлой версии", |fs| fs.write_synced(&tmp, &file))?;
                     let back = retry(&mut self.fs, &delays, "ротация: чтение прошлой версии", |fs| fs.read(&tmp, MAX_FILE))?;
-                    if back != file || format::decode_file(&back, &new_keys).is_err() {
+                    if let Err(p) = verify_written(&self.ring, &back, &file, target, h.generation) {
                         let _ = self.fs.remove(&tmp);
-                        return Err(VaultError::Format("перезапечатанная версия не совпала при проверке"));
+                        return Err(VaultError::Verify(p));
                     }
                     retry(&mut self.fs, &delays, "ротация: замена прошлой версии", |fs| fs.rename_replace(&tmp, &dst))?;
                     report.generations_resealed += 1;
                 }
                 ReadOutcome::Ok(..) | ReadOutcome::Missing => {}
-                ReadOutcome::Corrupt => report.notes.push("повреждённая прошлая версия пропущена"),
-                ReadOutcome::KeyMissing(e) => return Err(VaultError::KeyMissing(e)),
+                ReadOutcome::Corrupt | ReadOutcome::KeyMissing(_) => report.notes.push("неоднозначная прошлая версия не тронута"),
                 ReadOutcome::Io(e) => return Err(e),
             }
         }
-        // Какие эпохи ещё нужны: только по факту, по заголовкам файлов на диске.
+
+        // Шаг 5 (ревью шага 1, п. 1). Старый ключ удаляется только если про КАЖДЫЙ файл
+        // хранилища достоверно известно, что он ему не нужен: файл полностью проверен
+        // (`check_file(deep)`) и уже на новой эпохе. Любой другой исход — нечитаемый
+        // заголовок, обрезка, неверный тег, неизвестная эпоха, чужой id, ошибка чтения,
+        // старая эпоха — останавливает ротацию ДО изменения набора ключей. Признак ротации
+        // остаётся, файлы не трогаются; следующее открытие сообщит `rotation_pending`.
         for name in [MAIN, GENS[0], GENS[1], GENS[2]] {
-            let p = self.path(name);
-            if self.fs.exists(&p) {
-                if let Ok(b) = self.fs.read(&p, MAX_FILE) {
-                    if let Ok(h) = Header::parse(&b) {
-                        if !referenced.contains(&h.epoch) {
-                            referenced.push(h.epoch);
+            match self.inspect(name)? {
+                None => {}
+                Some(Ok(h)) if h.epoch == target => {}
+                Some(Ok(h)) => return Err(VaultError::RotationBlocked { file: name, problem: FileProblem::StaleEpoch(h.epoch) }),
+                Some(Err(problem)) => return Err(VaultError::RotationBlocked { file: name, problem }),
+            }
+        }
+        // Отложенные при восстановлении `*.corrupt-N`: их не читают и не удаляют, но ключ,
+        // которым они могли быть зашифрованы, сохраняется. Эпоха читается из заголовка;
+        // если заголовок не разбирается или id не свой — оставить ВСЕ старые ключи.
+        let mut keep = vec![target];
+        let mut keep_all = false;
+        for base in [MAIN, GENS[0], GENS[1], GENS[2]] {
+            for n in 1..1000 {
+                let qname = format!("{base}.corrupt-{n}");
+                let qp = self.path(&qname);
+                if !self.fs.exists(&qp) {
+                    break;
+                }
+                let bytes = retry(&mut self.fs, &delays, "ротация: чтение отложенного файла", |fs| fs.read(&qp, MAX_FILE))?;
+                match Header::parse(&bytes) {
+                    Ok(h) if h.vault_id == self.vault_id => {
+                        if self.ring.key(h.epoch).is_some() {
+                            if !keep.contains(&h.epoch) {
+                                keep.push(h.epoch);
+                            }
+                            report.kept_for.push(qname);
                         }
+                    }
+                    _ => {
+                        keep_all = true;
+                        report.kept_for.push(qname);
                     }
                 }
             }
         }
+        if keep_all {
+            keep = self.ring.keys.iter().map(|(e, _)| *e).collect();
+        }
 
-        // Шаг 5: убрать ключи, на которые больше никто не ссылается, и снять признак ротации.
+        // Набор ключей меняется последним шагом и одной записью.
         let mut ring = self.ring.clone();
-        report.old_keys_removed = ring.keys.iter().map(|(e, _)| *e).filter(|e| !referenced.contains(e)).collect();
-        ring.keys.retain(|(e, _)| referenced.contains(e));
+        report.old_keys_removed = ring.keys.iter().map(|(e, _)| *e).filter(|e| !keep.contains(e)).collect();
+        report.old_keys_kept = keep.iter().copied().filter(|e| *e != target).collect();
+        ring.keys.retain(|(e, _)| keep.contains(e));
         ring.rotating = 0;
         self.ring_store.store(&ring)?;
         self.ring = ring;
@@ -879,6 +1035,8 @@ pub(crate) mod testkit {
         pub name: &'static str,
         pub code: i32,
         pub times: usize,
+        /// Сколько подходящих операций пропустить без ошибки, прежде чем правило сработает.
+        pub after: usize,
     }
 
     pub type Files = Rc<RefCell<BTreeMap<PathBuf, Vec<u8>>>>;
@@ -917,6 +1075,10 @@ pub(crate) mod testkit {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             for r in self.rules.iter_mut() {
                 if r.op == op && name.ends_with(r.name) && r.times > 0 {
+                    if r.after > 0 {
+                        r.after -= 1;
+                        continue;
+                    }
                     r.times -= 1;
                     return Err(io::Error::from_raw_os_error(r.code));
                 }
@@ -1235,7 +1397,8 @@ mod tests {
         prepare: impl Fn() -> (MemFs, MemKeyring, Vec<(String, String, Vec<u8>)>),
         act: impl Fn(&mut V) -> Result<(), VaultError>,
         mode: Crash,
-    ) -> usize {
+        pending_ok: bool,
+    ) -> (usize, usize) {
         let (fs0, ring0, old) = prepare();
         // Сколько операций у действия без сбоя и каков результат.
         let new = {
@@ -1246,6 +1409,7 @@ mod tests {
             content(&v)
         };
         let mut n = 0;
+        let mut pending = 0;
         loop {
             let files = fs0.snapshot();
             let ring = deep(&ring0);
@@ -1259,7 +1423,7 @@ mod tests {
             drop(v);
             if !crashed {
                 assert!(r.is_ok(), "без сбоя действие должно пройти");
-                return n;
+                return (n, pending);
             }
             let disk = MemFs { files, ..Default::default() };
             let (v2, rep) = reopen(&disk, &ring).unwrap_or_else(|e| panic!("{mode:?}, операция {n}: не открылось: {e}"));
@@ -1267,8 +1431,18 @@ mod tests {
             assert!(got == old || got == new, "{mode:?}, операция {n}: данные не совпали ни со старыми, ни с новыми");
             assert!(!rep.rollback_warning, "{mode:?}, операция {n}: ложное предупреждение об откате");
             assert!(!names(&disk).iter().any(|f| f.ends_with(".tmp")), "{mode:?}, операция {n}: остался .tmp: {:?}", names(&disk));
-            assert!(rep.rotation_pending.is_none(), "{mode:?}, операция {n}: ротация не доведена");
-            assert!(v2.ring().rotating == 0);
+            match &rep.rotation_pending {
+                None => assert!(v2.ring().rotating == 0),
+                Some(e) => {
+                    // Ротация остановлена из-за неоднозначного файла: допустимо только с
+                    // диагностикой, и все ключи на месте — ни один не удалён молча.
+                    assert!(pending_ok, "{mode:?}, операция {n}: ротация не доведена: {e}");
+                    assert!(matches!(e, VaultError::RotationBlocked { .. }), "{mode:?}, операция {n}: {e}");
+                    let r = ring.saved.borrow().clone().unwrap();
+                    assert!(r.rotating != 0 && r.keys.len() == ring0.saved.borrow().as_ref().unwrap().keys.len() + 1);
+                    pending += 1;
+                }
+            }
             n += 1;
         }
     }
@@ -1296,7 +1470,7 @@ mod tests {
             v.save().map(|_| ())
         };
         for mode in [Crash::Before, Crash::After, Crash::TornTruncate, Crash::TornZero, Crash::TornMissing, Crash::TornBoth] {
-            let ops = crash_matrix(prepared, act, mode);
+            let (ops, _) = crash_matrix(prepared, act, mode, false);
             println!("сохранение, сбой {mode:?}: проверено точек сбоя {ops}");
             assert!(ops >= 8, "сохранение — не меньше 8 файловых операций, получено {ops}");
         }
@@ -1306,8 +1480,11 @@ mod tests {
     fn crash_during_rotation_at_every_step() {
         let act = |v: &mut V| -> Result<(), VaultError> { v.rotate().map(|_| ()) };
         for mode in [Crash::Before, Crash::After, Crash::TornTruncate, Crash::TornZero, Crash::TornMissing, Crash::TornBoth] {
-            let ops = crash_matrix(prepared, act, mode);
-            println!("ротация, сбой {mode:?}: проверено точек сбоя {ops}");
+            let (ops, pending) = crash_matrix(prepared, act, mode, true);
+            println!("ротация, сбой {mode:?}: проверено точек сбоя {ops}, из них ротация остановлена с сохранением ключей: {pending}");
+            if matches!(mode, Crash::Before | Crash::After) {
+                assert_eq!(pending, 0, "при атомарных исходах ротация всегда доводится");
+            }
             assert!(ops >= 20, "ротация — не меньше 20 файловых операций, получено {ops}");
         }
         // Итог ротации без сбоя: все файлы на новой эпохе, старый ключ убран.
@@ -1365,13 +1542,16 @@ mod tests {
         // Временные ошибки (32 — файл занят): повтор и успех.
         let (fs, ring, _) = prepared();
         let (mut v, _) = reopen(&fs, &ring).unwrap();
-        v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.tmp", code: 32, times: 2 }, Rule { op: "write", name: "vault.atv.tmp", code: 33, times: 1 }];
+        v.fs.rules = vec![
+            Rule { op: "rename", name: "vault.atv.tmp", code: 32, times: 2, after: 0 },
+            Rule { op: "write", name: "vault.atv.tmp", code: 33, times: 1, after: 0 },
+        ];
         v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
         assert!(v.save().is_ok());
         // Диск полон на шаге 1: .tmp удалён, vault.atv прежний, изменения в памяти.
         let (fs, ring, before) = prepared();
         let (mut v, _) = reopen(&fs, &ring).unwrap();
-        v.fs.rules = vec![Rule { op: "write", name: "vault.atv.tmp", code: 112, times: usize::MAX }];
+        v.fs.rules = vec![Rule { op: "write", name: "vault.atv.tmp", code: 112, times: usize::MAX, after: 0 }];
         v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
         assert!(matches!(v.save(), Err(VaultError::Io { code: Some(112), .. })));
         assert_eq!(v.len(), 4, "изменение осталось в памяти");
@@ -1381,7 +1561,7 @@ mod tests {
         // Сдвиг .2 → .3 не удаётся (постоянно): сохранение проходит, история не сдвинута.
         let (fs, ring, _) = prepared();
         let (mut v, _) = reopen(&fs, &ring).unwrap();
-        v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.2", code: 5, times: usize::MAX }];
+        v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.2", code: 5, times: usize::MAX, after: 0 }];
         v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
         let rep = v.save().unwrap();
         assert!(!rep.backup_copied && !rep.notes.is_empty());
@@ -1389,7 +1569,7 @@ mod tests {
         // Копия в .1 не удаётся: сохранение проходит.
         let (fs, ring, _) = prepared();
         let (mut v, _) = reopen(&fs, &ring).unwrap();
-        v.fs.rules = vec![Rule { op: "copy", name: "vault.atv.1.tmp", code: 112, times: usize::MAX }];
+        v.fs.rules = vec![Rule { op: "copy", name: "vault.atv.1.tmp", code: 112, times: usize::MAX, after: 0 }];
         v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
         let rep = v.save().unwrap();
         assert!(!rep.backup_copied);
@@ -1397,7 +1577,7 @@ mod tests {
         // Замена vault.atv не удаётся: ошибка, проверенный .tmp остаётся и доводится при запуске.
         let (fs, ring, _) = prepared();
         let (mut v, _) = reopen(&fs, &ring).unwrap();
-        v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.tmp", code: 5, times: usize::MAX }];
+        v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.tmp", code: 5, times: usize::MAX, after: 0 }];
         v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
         let expect = content(&v);
         assert!(v.save().is_err());
@@ -1409,7 +1589,7 @@ mod tests {
         // vault.gen не пишется: сохранение проходит, ложного отката нет.
         let (fs, ring, _) = prepared();
         let (mut v, _) = reopen(&fs, &ring).unwrap();
-        v.fs.rules = vec![Rule { op: "write", name: "vault.gen.tmp", code: 112, times: usize::MAX }];
+        v.fs.rules = vec![Rule { op: "write", name: "vault.gen.tmp", code: 112, times: usize::MAX, after: 0 }];
         let rep = v.save().unwrap();
         assert!(!rep.gen_hint_written);
         assert!(!reopen(&fs, &ring).unwrap().1.rollback_warning);
@@ -1478,7 +1658,7 @@ mod tests {
         let make = || {
             let (fs, ring, old) = prepared();
             let (mut v, _) = reopen(&fs, &ring).unwrap();
-            v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.tmp", code: 5, times: usize::MAX }];
+            v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.tmp", code: 5, times: usize::MAX, after: 0 }];
             v.add_entry("https://d.example", "d", "", b"pw-d", 4).unwrap();
             let new = content(&v);
             assert!(v.save().is_err());
@@ -1558,7 +1738,7 @@ mod tests {
         broken.fail = true;
         v.rng = Box::new(broken);
         let e2 = v.save().unwrap_err();
-        v.fs.rules = vec![Rule { op: "write", name: "vault.atv.tmp", code: 112, times: usize::MAX }];
+        v.fs.rules = vec![Rule { op: "write", name: "vault.atv.tmp", code: 112, times: usize::MAX, after: 0 }];
         for e in [e1, e2, VaultError::Io { step: "x", kind: io::ErrorKind::Other, code: Some(112) }] {
             texts.push(format!("{e:?}"));
             texts.push(e.to_string());
@@ -1596,5 +1776,285 @@ mod tests {
         let (v, rep) = reopen(&fs, &ring).unwrap();
         assert!(rep.initialized_empty);
         assert!(v.is_empty());
+    }
+
+    // ---------- Ревью шага 1: ротация при повреждённых поколениях ----------
+
+    /// Смещения полей заголовка (Д1): метка 0..8, версия 8..10, vault_id 10..26,
+    /// эпоха 26..30, поколение 30..38, nonce 38..62.
+    const OFF_VAULT_ID: usize = 10;
+    const OFF_EPOCH: usize = 26;
+    const OFF_GENERATION: usize = 30;
+
+    fn bytes_of(fs: &MemFs, name: &str) -> Vec<u8> {
+        fs.files.borrow().get(&dir().join(name)).cloned().unwrap()
+    }
+
+    fn epochs(ring: &MemKeyring) -> (Vec<u32>, u32) {
+        let r = ring.saved.borrow().clone().unwrap();
+        (r.keys.iter().map(|(e, _)| *e).collect(), r.rotating)
+    }
+
+    /// Испортить заданные файлы и проверить политику: ротация не начинается (новый ключ не
+    /// создан, старый на месте), диск не изменён ни на байт, причина названа; повтор и
+    /// повторное открытие дают то же, данные читаются.
+    fn assert_rotation_blocked(case: &str, damage: &[(&'static str, &dyn Fn(&mut Vec<u8>))], expect_file: &str, expect: &dyn Fn(FileProblem) -> bool) {
+        let (fs, ring, before) = prepared();
+        for (name, f) in damage {
+            let mut b = bytes_of(&fs, name);
+            f(&mut b);
+            fs.files.borrow_mut().insert(dir().join(name), b);
+        }
+        let (mut v, open_rep) = reopen(&fs, &ring).unwrap();
+        assert!(open_rep.renamed_corrupt.is_empty(), "{case}: при целом vault.atv прошлые версии не переименовываются");
+        let snap = fs.snapshot();
+        let err = v.rotate().unwrap_err();
+        let VaultError::RotationBlocked { file, problem } = err.clone() else {
+            panic!("{case}: ожидалась остановка ротации, получено {err}")
+        };
+        println!("{case}: {err}");
+        assert_eq!(file, expect_file, "{case}");
+        assert!(expect(problem), "{case}: причина {problem:?}");
+        assert_eq!(epochs(&ring), (vec![1], 0), "{case}: старый ключ на месте, ротация не начата");
+        assert_eq!(*fs.files.borrow(), *snap.borrow(), "{case}: диск изменён");
+        assert_eq!(content(&v), before, "{case}");
+        assert_eq!(v.rotate().unwrap_err(), err, "{case}: повтор");
+        assert_eq!(*fs.files.borrow(), *snap.borrow(), "{case}: диск изменён повтором");
+        drop(v);
+        let (v2, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.rotation_pending.is_none(), "{case}");
+        assert_eq!(content(&v2), before, "{case}");
+        assert_eq!(*fs.files.borrow(), *snap.borrow(), "{case}: диск изменён открытием");
+    }
+
+    #[test]
+    fn rotation_keeps_old_key_when_generation_is_damaged() {
+        let header_only = |p: FileProblem| p == FileProblem::Header;
+        // 1. Повреждён только заголовок: метка (заголовок не разбирается) …
+        assert_rotation_blocked("заголовок: метка", &[(GENS[1], &|b: &mut Vec<u8>| b[0] ^= 0xFF)], GENS[1], &header_only);
+        // … версия формата …
+        assert_rotation_blocked("заголовок: версия", &[(GENS[1], &|b: &mut Vec<u8>| b[8] = 9)], GENS[1], &header_only);
+        // … поле поколения (заголовок разбирается, но он — AAD, тег не сходится) …
+        assert_rotation_blocked("заголовок: поколение", &[(GENS[1], &|b: &mut Vec<u8>| b[OFF_GENERATION] ^= 1)], GENS[1], &|p| {
+            p == FileProblem::Auth
+        });
+        // … идентификатор хранилища.
+        assert_rotation_blocked("заголовок: vault_id", &[(GENS[1], &|b: &mut Vec<u8>| b[OFF_VAULT_ID] ^= 1)], GENS[1], &|p| {
+            p == FileProblem::ForeignVault
+        });
+        // 2. Заголовок читается, тег не проходит: последний байт и байт шифротекста.
+        assert_rotation_blocked("тег", &[(GENS[2], &|b: &mut Vec<u8>| *b.last_mut().unwrap() ^= 1)], GENS[2], &|p| p == FileProblem::Auth);
+        assert_rotation_blocked("шифротекст", &[(GENS[0], &|b: &mut Vec<u8>| b[70] ^= 1)], GENS[0], &|p| p == FileProblem::Auth);
+        // 3. Обрезан: внутри заголовка, ровно по заголовок, внутри тега, наполовину, до пустого.
+        for cut in [10usize, 62, 62 + 8, 0] {
+            let case = format!("обрезан до {cut}");
+            assert_rotation_blocked(&case, &[(GENS[1], &move |b: &mut Vec<u8>| b.truncate(cut))], GENS[1], &header_only);
+        }
+        assert_rotation_blocked(
+            "обрезан наполовину",
+            &[(GENS[1], &|b: &mut Vec<u8>| {
+                let n = b.len() / 2;
+                b.truncate(n)
+            })],
+            GENS[1],
+            &|p| p == FileProblem::Auth,
+        );
+        // 4. Неизвестная эпоха: заголовок цел, ключа эпохи 99 в наборе нет.
+        assert_rotation_blocked(
+            "неизвестная эпоха",
+            &[(GENS[2], &|b: &mut Vec<u8>| b[OFF_EPOCH..OFF_EPOCH + 4].copy_from_slice(&99u32.to_le_bytes()))],
+            GENS[2],
+            &|p| p == FileProblem::UnknownEpoch(99),
+        );
+        // 5. Несколько поколений сразу: .1 — заголовок, .2 — обрезан, .3 — тег.
+        assert_rotation_blocked(
+            "повреждены .1, .2 и .3",
+            &[
+                (GENS[0], &|b: &mut Vec<u8>| b[0] ^= 0xFF),
+                (GENS[1], &|b: &mut Vec<u8>| b.truncate(30)),
+                (GENS[2], &|b: &mut Vec<u8>| *b.last_mut().unwrap() ^= 1),
+            ],
+            GENS[0],
+            &header_only,
+        );
+        assert_rotation_blocked(
+            "повреждены .2 и .3",
+            &[(GENS[1], &|b: &mut Vec<u8>| b[OFF_GENERATION] ^= 1), (GENS[2], &|b: &mut Vec<u8>| b[OFF_EPOCH] = 77)],
+            GENS[1],
+            &|p| p == FileProblem::Auth,
+        );
+    }
+
+    #[test]
+    fn damage_during_started_rotation_keeps_both_keys() {
+        // Шаг 1 выполнен (новый ключ записан), процесс упал; до следующего запуска .2
+        // повредился. Доведение при открытии останавливается до шага 2: оба ключа на
+        // месте, ни один файл не изменён, причина в отчёте открытия.
+        for (case, damage, problem) in [
+            ("заголовок", &(|b: &mut Vec<u8>| b[0] ^= 0xFF) as &dyn Fn(&mut Vec<u8>), FileProblem::Header),
+            ("тег", &|b: &mut Vec<u8>| *b.last_mut().unwrap() ^= 1, FileProblem::Auth),
+            ("обрезан", &|b: &mut Vec<u8>| b.truncate(40), FileProblem::Header),
+            ("неизвестная эпоха", &|b: &mut Vec<u8>| b[OFF_EPOCH] = 99, FileProblem::UnknownEpoch(99)),
+        ] {
+            let (fs, ring, before) = prepared();
+            let (mut v, _) = reopen(&fs, &ring).unwrap();
+            v.ring_store.crash_after_store_at = Some(*ring.stores.borrow());
+            assert!(v.rotate().is_err());
+            drop(v);
+            assert_eq!(epochs(&ring), (vec![1, 2], 2));
+            let mut b = bytes_of(&fs, GENS[1]);
+            damage(&mut b);
+            fs.files.borrow_mut().insert(dir().join(GENS[1]), b);
+            let snap = fs.snapshot();
+            let (v2, rep) = reopen(&fs, &ring).unwrap();
+            assert_eq!(rep.rotation_pending, Some(VaultError::RotationBlocked { file: GENS[1], problem }), "{case}");
+            assert_eq!(epochs(&ring), (vec![1, 2], 2), "{case}");
+            assert_eq!(*fs.files.borrow(), *snap.borrow(), "{case}: диск изменён");
+            assert_eq!(content(&v2), before, "{case}");
+        }
+        // Повреждение появилось, когда текущий файл уже перешифрован (шаг 3 сделан): шаг 4
+        // не трогает повреждённый файл, шаг 5 не удаляет старый ключ.
+        let (fs, ring, before) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "write", name: "vault.atv.2.tmp", code: 112, times: 1, after: 0 }];
+        assert!(v.rotate().is_err(), "шаг 4 прерван ошибкой записи");
+        drop(v);
+        assert_eq!(Header::parse(&bytes_of(&fs, MAIN)).unwrap().epoch, 2);
+        fs.files.borrow_mut().get_mut(&dir().join(GENS[1])).unwrap()[70] ^= 1;
+        let damaged = bytes_of(&fs, GENS[1]);
+        let (v2, rep) = reopen(&fs, &ring).unwrap();
+        assert_eq!(rep.rotation_pending, Some(VaultError::RotationBlocked { file: GENS[1], problem: FileProblem::Auth }));
+        assert_eq!(epochs(&ring), (vec![1, 2], 2));
+        assert_eq!(bytes_of(&fs, GENS[1]), damaged);
+        assert_eq!(Header::parse(&bytes_of(&fs, GENS[2])).unwrap().epoch, 2, ".3 перешифрован");
+        assert_eq!(content(&v2), before);
+    }
+
+    #[test]
+    fn blocked_rotation_completes_once_state_is_unambiguous() {
+        // Повреждённый .2 убран владельцем (отдельное решение, не автоматика) — ротация
+        // доводится, и только теперь старый ключ удаляется.
+        let (fs, ring, before) = prepared();
+        fs.files.borrow_mut().get_mut(&dir().join(GENS[1])).unwrap()[0] ^= 0xFF;
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        assert!(matches!(v.rotate(), Err(VaultError::RotationBlocked { .. })));
+        fs.files.borrow_mut().remove(&dir().join(GENS[1]));
+        let rep = v.rotate().unwrap();
+        assert_eq!(rep.old_keys_removed, vec![1]);
+        assert_eq!(epochs(&ring), (vec![2], 0));
+        assert_eq!(content(&v), before);
+    }
+
+    #[test]
+    fn read_error_during_final_check_keeps_keys() {
+        // Шаг 4 читает .2 успешно, проверка шага 5 — ошибка устройства. Ключи не трогаются.
+        let (fs, ring, before) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "read", name: "vault.atv.2", code: 1117, times: 1, after: 1 }];
+        let err = v.rotate().unwrap_err();
+        assert!(matches!(err, VaultError::Io { code: Some(1117), .. }), "{err}");
+        assert_eq!(epochs(&ring), (vec![1, 2], 2));
+        drop(v);
+        let (v2, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.rotation_resumed);
+        assert_eq!(epochs(&ring), (vec![2], 0));
+        assert_eq!(content(&v2), before);
+    }
+
+    #[test]
+    fn quarantined_files_keep_their_keys() {
+        // vault.atv испорчен в шифротексте (заголовок цел, эпоха 1) — при открытии он
+        // отложен в vault.atv.corrupt-1. Ротация доводится, но ключ эпохи 1 остаётся.
+        let (fs, ring, _) = prepared();
+        fs.files.borrow_mut().get_mut(&dir().join(MAIN)).unwrap()[70] ^= 1;
+        let (mut v, rep) = reopen(&fs, &ring).unwrap();
+        assert_eq!(rep.renamed_corrupt, vec!["vault.atv.corrupt-1".to_string()]);
+        let q = bytes_of(&fs, "vault.atv.corrupt-1");
+        let r1 = v.rotate().unwrap();
+        assert_eq!((r1.old_keys_removed.clone(), r1.old_keys_kept.clone()), (vec![], vec![1]));
+        assert_eq!(r1.kept_for, vec!["vault.atv.corrupt-1".to_string()]);
+        assert_eq!(epochs(&ring), (vec![1, 2], 0));
+        // Вторая ротация: эпоха 2 больше никому не нужна — удаляется; эпоха 1 — нет.
+        let r2 = v.rotate().unwrap();
+        assert_eq!((r2.old_keys_removed, r2.old_keys_kept), (vec![2], vec![1]));
+        assert_eq!(epochs(&ring), (vec![1, 3], 0));
+        assert_eq!(bytes_of(&fs, "vault.atv.corrupt-1"), q, "отложенный файл не тронут");
+
+        // Заголовок отложенного файла не читается — эпоху не узнать: остаются ВСЕ ключи.
+        let (fs, ring, _) = prepared();
+        fs.files.borrow_mut().get_mut(&dir().join(MAIN)).unwrap().truncate(20);
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        let r1 = v.rotate().unwrap();
+        assert!(r1.old_keys_removed.is_empty());
+        let r2 = v.rotate().unwrap();
+        assert!(r2.old_keys_removed.is_empty());
+        assert_eq!((r2.old_keys_kept, r2.kept_for), (vec![1, 2], vec!["vault.atv.corrupt-1".to_string()]));
+        assert_eq!(epochs(&ring), (vec![1, 2, 3], 0));
+    }
+
+    // ---------- Ревью шага 1: полная проверка записанного ----------
+
+    #[test]
+    fn written_files_get_full_check() {
+        // Обычное сохранение: пароль не открывается / индекс нарушает предел — файл не принят.
+        for (kind, problem) in [(Sabotage::Secret, FileProblem::Secrets), (Sabotage::HistoryLimit, FileProblem::Index)] {
+            let (fs, ring, before) = prepared();
+            let snap = fs.snapshot();
+            let (mut v, _) = reopen(&fs, &ring).unwrap();
+            v.sabotage = Some((MAIN, kind));
+            assert_eq!(v.save().unwrap_err(), VaultError::Verify(problem), "{kind:?}");
+            assert_eq!(*fs.files.borrow(), *snap.borrow(), "{kind:?}: диск не изменился");
+            assert_eq!(content(&v), before);
+        }
+        // Ротация, текущий файл и каждое прошлое поколение: перезапечатанное с ошибкой не
+        // заменяет исходное, .tmp убран, оба ключа на месте; без порчи ротация доводится.
+        for target in [MAIN, GENS[0], GENS[1], GENS[2]] {
+            for (kind, problem) in [(Sabotage::Secret, FileProblem::Secrets), (Sabotage::HistoryLimit, FileProblem::Index)] {
+                let (fs, ring, before) = prepared();
+                let original = bytes_of(&fs, target);
+                let (mut v, _) = reopen(&fs, &ring).unwrap();
+                v.sabotage = Some((target, kind));
+                assert_eq!(v.rotate().unwrap_err(), VaultError::Verify(problem), "{target} {kind:?}");
+                if target == MAIN {
+                    assert_eq!(bytes_of(&fs, MAIN), original, "{kind:?}: vault.atv не заменён");
+                } else {
+                    // Поколение не заменено: всё ещё целое и на старой эпохе.
+                    let r = ring.saved.borrow().clone().unwrap();
+                    let (h, _) = check_file(&r, &bytes_of(&fs, target), true).unwrap();
+                    assert_eq!(h.epoch, 1, "{target} {kind:?}: не заменено перезапечатанным с ошибкой");
+                }
+                assert!(!names(&fs).iter().any(|f| f.ends_with(".tmp")), "{target} {kind:?}");
+                assert_eq!(epochs(&ring), (vec![1, 2], 2), "{target} {kind:?}");
+                drop(v);
+                let (v2, rep) = reopen(&fs, &ring).unwrap();
+                assert!(rep.rotation_resumed, "{target} {kind:?}");
+                assert_eq!(epochs(&ring), (vec![2], 0));
+                assert_eq!(content(&v2), before);
+            }
+        }
+    }
+
+    #[test]
+    fn check_file_covers_every_layer() {
+        let (fs, ring, _) = prepared();
+        let r = ring.saved.borrow().clone().unwrap();
+        let good = bytes_of(&fs, MAIN);
+        assert!(check_file(&r, &good, true).is_ok());
+        let keys = VaultKeys::derive(r.key(1).unwrap(), &r.vault_id);
+        let h = Header::parse(&good).unwrap();
+        let seal = |json: &[u8]| format::encode_file(&h, &keys, json).unwrap();
+        // Тег верен, но JSON, версия индекса или структура записи — нет.
+        for json in [&b"not json"[..], br#"{"v":2,"entries":[]}"#, br#"{"v":1,"entries":[],"x":1}"#, br#"{"v":1,"entries":[{"id":"00"}]}"#] {
+            assert_eq!(check_file(&r, &seal(json), false).unwrap_err(), FileProblem::Index);
+        }
+        // Пароль запечатан другим ключом записи: структура верна, глубокая проверка — нет.
+        let (_, mut idx) = check_file(&r, &good, false).unwrap();
+        idx.entries.swap(0, 1);
+        let (a, b) = (idx.entries[0].id, idx.entries[1].id);
+        idx.entries[0].id = b;
+        idx.entries[1].id = a;
+        let swapped = seal(&format::index_to_json(&idx));
+        assert!(check_file(&r, &swapped, false).is_ok());
+        assert_eq!(check_file(&r, &swapped, true).unwrap_err(), FileProblem::Secrets);
     }
 }
