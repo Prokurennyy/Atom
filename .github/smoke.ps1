@@ -470,7 +470,7 @@ public static class PwIn {
         return $ok
       }
       $ld = { (Get-ChildItem -Recurse -ErrorAction SilentlyContinue -Path $prof -Filter 'Login Data' | Select-Object -First 1).FullName }
-      function Db() { $f = & $ld; if ($f) { python .github/pwdb.py $f $user } else { 'pwdb: базы нет' } }
+      function Db() { $f = & $ld; if ($f) { python .github/pwdb.py $f $user } else { 'pwdb: no database' } }
 
       # Фаза 1: автосохранение включено (как сейчас), сохраняем пароль сайта A.
       $p = Open 'pwtest' $A
@@ -480,7 +480,7 @@ public static class PwIn {
       $uia | ForEach-Object { Write-Host "[pw0b] фаза 1 $_" }
       Start-Sleep 3; Close $p
       $db1 = @(Db); $db1 | ForEach-Object { Write-Host "[pw0b] фаза 1 $_" }
-      $res['1. Сохранить старый пароль'] = $sent -and ($db1 -match 'записей 1') -and ($db1 -match '127.0.0.1:8123.*совпал=True')
+      $res['1. Сохранить старый пароль'] = $sent -and ($db1 -match 'entries 1') -and ($db1 -match '127.0.0.1:8123.*login-match=True')
 
       # Фаза 2: контроль — движок подставляет пароль при включённом автосохранении.
       $p = Open 'pwtest' $A
@@ -503,7 +503,7 @@ public static class PwIn {
       Shot 'phase4-after-submit'
       Close $p
       $db4 = @(Db); $db4 | ForEach-Object { Write-Host "[pw0b] фаза 4 $_" }
-      $res['4. Новый пароль не сохраняется'] = $sent -and (-not $found4) -and ($db4 -match 'записей 1') -and -not ($db4 -match '127.0.0.1:8124')
+      $res['4. Новый пароль не сохраняется'] = $sent -and (-not $found4) -and ($db4 -match 'entries 1') -and -not ($db4 -match '127.0.0.1:8124')
 
       # Фаза 5: откат — без флага A подставляется, на B снова предлагают сохранить (не нажимаем).
       $p = Open 'pwtest' $A

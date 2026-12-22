@@ -1,11 +1,10 @@
-# Шаг 0b: ищет кнопку в окнах движка WebView2 (окно «Сохранить пароль?») через UI Automation.
-# Запускается в Windows PowerShell 5.1: там есть System.Windows.Automation.
-#   -Mode click — нажать первую найденную кнопку из списка имён; find — только сообщить.
-# Печатает строки «uia: …». Имена других кнопок печатаются для отладки (без значений полей).
-param([string]$Mode = 'find', [int]$Seconds = 10, [string]$Names = 'Save|Сохранить|Зберегти')
+# Step 0b: find a button in WebView2 engine windows (the "Save your password?" bubble) via UI Automation.
+# Runs in Windows PowerShell 5.1 (System.Windows.Automation). ASCII only: PS 5.1 reads scripts as ANSI.
+#   -Mode click: invoke the first matching button; find: only report.
+# Prints "uia: ..." lines with button names only (never field values).
+param([string]$Mode = 'find', [int]$Seconds = 10, [string]$Names = 'Save')
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $re = "^($Names)$"
-$pids = @(Get-Process msedgewebview2, atom -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $btn = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::Button)
 $seen = @{}
@@ -17,12 +16,12 @@ while ((Get-Date) -lt $deadline) {
     try { $buttons = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btn) } catch { continue }
     foreach ($b in $buttons) {
       $name = $b.Current.Name
-      if (-not $seen.ContainsKey($name)) { $seen[$name] = 1; "uia: кнопка «$name» в окне «$($w.Current.ClassName)»" }
+      if (-not $seen.ContainsKey($name)) { $seen[$name] = 1; "uia: button '$name' in window class '$($w.Current.ClassName)'" }
       if ($name -match $re) {
-        "uia: найдена «$name»"
+        "uia: found '$name'"
         if ($Mode -eq 'click') {
           $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-          "uia: нажата «$name»"
+          "uia: clicked '$name'"
         }
         exit 0
       }
@@ -30,5 +29,5 @@ while ((Get-Date) -lt $deadline) {
   }
   Start-Sleep -Milliseconds 400
 }
-"uia: не найдена за $Seconds с"
+"uia: not found in $Seconds s"
 exit 1
