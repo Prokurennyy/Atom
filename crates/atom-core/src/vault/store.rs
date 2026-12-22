@@ -1,0 +1,1600 @@
+//! Хранилище на диске: запись поколениями (Д13), обработка ошибок и восстановление (Д18),
+//! операции с записями (Д1, Д11, Д16) и протокол ротации ключа (Д3).
+//!
+//! Все файловые операции идут через [`FsOps`]. Производственная реализация [`StdFs`] —
+//! стандартная библиотека Rust; Windows-специфика (`MOVEFILE_WRITE_THROUGH`, файл-блокировка
+//! без совместного доступа) — шаг 2. Тестовая реализация с имитацией сбоев — в тестах ниже.
+//!
+//! Восстановление опирается только на фактическое состояние файлов и успешную расшифровку:
+//! атомарность переименования не предполагается.
+
+use super::crypto::{self, fresh_nonce, secret_aad, RandomSource, VaultKeys, NONCE_LEN};
+use super::format::{self, Entry, EntryId, Header, Index, Sealed, MAX_FILE, MAX_HISTORY, MAX_NOTE, MAX_ORIGIN, MAX_PASSWORD, MAX_USERNAME};
+use super::{Keyring, KeyringStore, RootKey, VaultError};
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+pub const MAIN: &str = "vault.atv";
+pub const MAIN_TMP: &str = "vault.atv.tmp";
+pub const GENS: [&str; 3] = ["vault.atv.1", "vault.atv.2", "vault.atv.3"];
+pub const GEN_HINT: &str = "vault.gen";
+
+/// Файловые операции хранилища. Каждая возвращает ошибку ОС как есть.
+pub trait FsOps {
+    /// Прочитать файл целиком; больше `max` байт — ошибка.
+    fn read(&mut self, path: &Path, max: u64) -> io::Result<Vec<u8>>;
+    /// Создать (или перезаписать) файл, записать, сбросить на диск, закрыть.
+    fn write_synced(&mut self, path: &Path, data: &[u8]) -> io::Result<()>;
+    /// Скопировать и сбросить копию на диск.
+    fn copy_synced(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Переименовать с заменой существующего файла.
+    fn rename_replace(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+    fn remove(&mut self, path: &Path) -> io::Result<()>;
+    fn exists(&mut self, path: &Path) -> bool;
+}
+
+/// Производственные файловые операции на стандартной библиотеке.
+///
+/// Ограничение шага 1: `std::fs::rename` на Windows не передаёт `MOVEFILE_WRITE_THROUGH`,
+/// а блокировки `passwords\.lock` нет. Это добавляет шаг 2 (Windows API там разрешён).
+pub struct StdFs;
+
+impl FsOps for StdFs {
+    fn read(&mut self, path: &Path, max: u64) -> io::Result<Vec<u8>> {
+        let len = std::fs::metadata(path)?.len();
+        if len > max {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "файл больше предела"));
+        }
+        std::fs::read(path)
+    }
+    fn write_synced(&mut self, path: &Path, data: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(path)?;
+        f.write_all(data)?;
+        f.sync_all()
+    }
+    fn copy_synced(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::copy(from, to)?;
+        std::fs::OpenOptions::new().write(true).open(to)?.sync_all()
+    }
+    fn rename_replace(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        std::fs::remove_file(path)
+    }
+    fn exists(&mut self, path: &Path) -> bool {
+        path.exists()
+    }
+}
+
+/// Кратковременные ошибки (файл занят антивирусом или индексатором): повтор (Д18).
+fn transient(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+fn io_err(step: &'static str, e: &io::Error) -> VaultError {
+    VaultError::Io { step, kind: e.kind(), code: e.raw_os_error() }
+}
+
+fn retry<F: FsOps, T>(fs: &mut F, delays: &[Duration; 3], step: &'static str, mut op: impl FnMut(&mut F) -> io::Result<T>) -> Result<T, VaultError> {
+    let mut attempt = 0;
+    loop {
+        match op(fs) {
+            Ok(v) => return Ok(v),
+            Err(e) if transient(&e) && attempt < delays.len() => {
+                std::thread::sleep(delays[attempt]);
+                attempt += 1;
+            }
+            Err(e) => return Err(io_err(step, &e)),
+        }
+    }
+}
+
+/// Итог сохранения. Без данных записей.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SaveReport {
+    pub generation: u64,
+    /// `.1`–`.3` сдвинуты и текущая версия скопирована в `.1`.
+    pub backup_copied: bool,
+    pub gen_hint_written: bool,
+    /// Что не удалось, но не помешало сохранению (Д18: история важнее не текущих данных).
+    pub notes: Vec<&'static str>,
+}
+
+/// Итог открытия: что нашли на диске и что сделали.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OpenReport {
+    pub generation: u64,
+    pub epoch: u32,
+    /// Был целый `vault.atv.tmp` новее `vault.atv` — сохранение доведено до конца.
+    pub promoted_tmp: bool,
+    /// `vault.atv` не открылся, данные взяты из этой прошлой версии.
+    pub recovered_from: Option<&'static str>,
+    /// Нечитаемые файлы, переименованные в `*.corrupt-N`. Ничего не удаляется.
+    pub renamed_corrupt: Vec<String>,
+    /// `vault.gen` новее открытого файла: возможен откат к старой копии.
+    pub rollback_warning: bool,
+    /// Файлов хранилища не было вовсе, хотя набор ключей есть: создано пустое (Д18).
+    pub initialized_empty: bool,
+    /// Незавершённая ротация доведена до конца.
+    pub rotation_resumed: bool,
+    /// Ротация не завершилась; останется незавершённой до следующей попытки.
+    pub rotation_pending: Option<VaultError>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RotateReport {
+    pub from_epoch: u32,
+    pub to_epoch: u32,
+    /// Сколько прошлых версий (`.1`–`.3`) перезапечатано новым ключом.
+    pub generations_resealed: usize,
+    /// Эпохи, ключи которых удалены из набора: на них не ссылается ни один файл.
+    pub old_keys_removed: Vec<u32>,
+    pub notes: Vec<&'static str>,
+}
+
+/// Запись без пароля — для списка. Логин и заметка — данные человека, в `Debug` их нет.
+#[derive(Clone)]
+pub struct EntryMeta {
+    pub id: EntryId,
+    pub origin: String,
+    pub username: String,
+    pub note: String,
+    pub created: u64,
+    pub updated: u64,
+    pub history_len: usize,
+}
+
+impl fmt::Debug for EntryMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EntryMeta({:?})", self.id)
+    }
+}
+
+enum ReadOutcome {
+    Ok(Header, Index),
+    Missing,
+    KeyMissing(u32),
+    Corrupt,
+    Io(VaultError),
+}
+
+pub struct Vault<F: FsOps, R: KeyringStore> {
+    fs: F,
+    ring_store: R,
+    ring: Keyring,
+    dir: PathBuf,
+    rng: Box<dyn RandomSource>,
+    vault_id: [u8; 16],
+    epoch: u32,
+    generation: u64,
+    keys: VaultKeys,
+    index: Index,
+    /// nonce индекса в `vault.atv` и `.1`–`.3` (Д16, п. 2).
+    known_index_nonces: Vec<[u8; NONCE_LEN]>,
+    /// Паузы между повторами (Д18): 100, 300, 1000 мс. В тестах — нули.
+    pub retry_delays: [Duration; 3],
+}
+
+impl<F: FsOps, R: KeyringStore> fmt::Debug for Vault<F, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Vault(эпоха {}, поколение {}, записей {})", self.epoch, self.generation, self.index.entries.len())
+    }
+}
+
+const DEFAULT_DELAYS: [Duration; 3] = [Duration::from_millis(100), Duration::from_millis(300), Duration::from_millis(1000)];
+
+fn check_len(s: &str, max: usize, what: &'static str) -> Result<(), VaultError> {
+    if s.len() > max {
+        return Err(VaultError::Limit(what));
+    }
+    Ok(())
+}
+
+/// Собрать файл хранилища с новым nonce индекса, не совпадающим с известными (Д16).
+fn encode(
+    rng: &mut dyn RandomSource,
+    known: &mut Vec<[u8; NONCE_LEN]>,
+    vault_id: [u8; 16],
+    index: &Index,
+    epoch: u32,
+    keys: &VaultKeys,
+    generation: u64,
+) -> Result<Vec<u8>, VaultError> {
+    let nonce = fresh_nonce(rng, known)?;
+    known.push(nonce);
+    let header = Header { vault_id, epoch, generation, nonce };
+    let json = format::index_to_json(index);
+    format::encode_file(&header, keys, &json)
+}
+
+/// Перезапечатать все пароли индекса ключами другой эпохи (ротация, Д3).
+fn reseal_index(index: &Index, old: &VaultKeys, new: &VaultKeys, vault_id: &[u8; 16], rng: &mut dyn RandomSource) -> Result<Index, VaultError> {
+    let mut out = Index { entries: Vec::with_capacity(index.entries.len()) };
+    for e in &index.entries {
+        let k_old = old.entry_key(vault_id, &e.id.0);
+        let k_new = new.entry_key(vault_id, &e.id.0);
+        let mut used: Vec<[u8; NONCE_LEN]> = Vec::new();
+        let mut reseal = |s: &Sealed, slot: u8| -> Result<Sealed, VaultError> {
+            let aad = secret_aad(vault_id, &e.id.0, &e.origin, slot, s.rev);
+            let pt = crypto::open(&k_old, &s.nonce, &s.ct, &aad)?;
+            let nonce = fresh_nonce(rng, &used)?;
+            used.push(nonce);
+            Ok(Sealed { nonce, ct: crypto::seal(&k_new, &nonce, &pt, &aad)?, rev: s.rev })
+        };
+        let secret = reseal(&e.secret, 0)?;
+        let history = e.history.iter().enumerate().map(|(i, s)| reseal(s, i as u8 + 1)).collect::<Result<Vec<_>, _>>()?;
+        out.entries.push(Entry { secret, history, ..e.clone() });
+    }
+    Ok(out)
+}
+
+impl<F: FsOps, R: KeyringStore> Vault<F, R> {
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    /// Новое хранилище. Ключ сохраняется в набор ключей ДО первого файла (Д3).
+    pub fn create(mut fs: F, mut ring_store: R, dir: PathBuf, mut rng: Box<dyn RandomSource>) -> Result<Self, VaultError> {
+        if ring_store.load()?.is_some() || fs.exists(&dir.join(MAIN)) {
+            return Err(VaultError::AlreadyExists);
+        }
+        let mut vault_id = [0u8; 16];
+        rng.fill(&mut vault_id)?;
+        let root = RootKey::generate(&mut *rng)?;
+        let ring = Keyring { vault_id, keys: vec![(1, root)], rotating: 0 };
+        ring_store.store(&ring)?;
+        let keys = VaultKeys::derive(ring.key(1).expect("ключ эпохи 1"), &vault_id);
+        let mut v = Vault {
+            fs,
+            ring_store,
+            ring,
+            dir,
+            rng,
+            vault_id,
+            epoch: 1,
+            generation: 0,
+            keys,
+            index: Index::default(),
+            known_index_nonces: Vec::new(),
+            retry_delays: DEFAULT_DELAYS,
+        };
+        v.save()?;
+        Ok(v)
+    }
+
+    fn read_file(&mut self, name: &str) -> ReadOutcome {
+        let path = self.path(name);
+        if !self.fs.exists(&path) {
+            return ReadOutcome::Missing;
+        }
+        let delays = self.retry_delays;
+        let bytes = match retry(&mut self.fs, &delays, "чтение файла хранилища", |fs| fs.read(&path, MAX_FILE)) {
+            Ok(b) => b,
+            Err(VaultError::Io { kind: io::ErrorKind::NotFound, .. }) => return ReadOutcome::Missing,
+            Err(VaultError::Io { kind: io::ErrorKind::InvalidData, .. }) => return ReadOutcome::Corrupt,
+            Err(e) => return ReadOutcome::Io(e),
+        };
+        let header = match Header::parse(&bytes) {
+            Ok(h) if h.vault_id == self.ring.vault_id => h,
+            _ => return ReadOutcome::Corrupt,
+        };
+        let Some(root) = self.ring.key(header.epoch) else { return ReadOutcome::KeyMissing(header.epoch) };
+        let keys = VaultKeys::derive(root, &self.ring.vault_id);
+        let Ok((_, pt)) = format::decode_file(&bytes, &keys) else { return ReadOutcome::Corrupt };
+        match format::index_from_json(&pt) {
+            Ok(index) => ReadOutcome::Ok(header, index),
+            Err(_) => ReadOutcome::Corrupt,
+        }
+    }
+
+    fn header_nonce(&mut self, name: &str) -> Option<[u8; NONCE_LEN]> {
+        let path = self.path(name);
+        if !self.fs.exists(&path) {
+            return None;
+        }
+        let bytes = self.fs.read(&path, MAX_FILE).ok()?;
+        Header::parse(&bytes).ok().map(|h| h.nonce)
+    }
+
+    fn rename_corrupt(&mut self, name: &str, report: &mut OpenReport) {
+        for n in 1..1000 {
+            let target = format!("{name}.corrupt-{n}");
+            let tp = self.path(&target);
+            if !self.fs.exists(&tp) {
+                let from = self.path(name);
+                let delays = self.retry_delays;
+                if retry(&mut self.fs, &delays, "переименование повреждённого файла", |fs| fs.rename_replace(&from, &tp)).is_ok()
+                {
+                    report.renamed_corrupt.push(target);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Шаги 2–4 (Д13): `.2 → .3`, `.1 → .2`, копия `vault.atv → .1`. Сбой здесь не мешает
+    /// сохранению текущих данных; он только сокращает историю.
+    fn shift_backups(&mut self, notes: &mut Vec<&'static str>) -> bool {
+        let main = self.path(MAIN);
+        if !self.fs.exists(&main) {
+            return false;
+        }
+        let delays = self.retry_delays;
+        let [g1, g2, g3] = GENS.map(|g| self.path(g));
+        if self.fs.exists(&g2) && retry(&mut self.fs, &delays, "сдвиг .2 → .3", |fs| fs.rename_replace(&g2, &g3)).is_err() {
+            notes.push("сдвиг .2 → .3 не удался, история не сдвинута");
+            return false;
+        }
+        if self.fs.exists(&g1) && retry(&mut self.fs, &delays, "сдвиг .1 → .2", |fs| fs.rename_replace(&g1, &g2)).is_err() {
+            notes.push("сдвиг .1 → .2 не удался, история не сдвинута");
+            return false;
+        }
+        let g1tmp = self.path("vault.atv.1.tmp");
+        let ok = retry(&mut self.fs, &delays, "копия в .1", |fs| fs.copy_synced(&main, &g1tmp)).is_ok()
+            && retry(&mut self.fs, &delays, "переименование .1.tmp → .1", |fs| fs.rename_replace(&g1tmp, &g1)).is_ok();
+        if !ok {
+            let _ = self.fs.remove(&g1tmp);
+            notes.push("копия текущей версии в .1 не создана");
+        }
+        ok
+    }
+
+    fn write_gen_hint(&mut self, generation: u64) -> Result<(), VaultError> {
+        let tmp = self.path("vault.gen.tmp");
+        let dst = self.path(GEN_HINT);
+        let delays = self.retry_delays;
+        let text = generation.to_string();
+        retry(&mut self.fs, &delays, "запись vault.gen.tmp", |fs| fs.write_synced(&tmp, text.as_bytes()))?;
+        retry(&mut self.fs, &delays, "переименование vault.gen", |fs| fs.rename_replace(&tmp, &dst))
+    }
+
+    fn read_gen_hint(&mut self) -> u64 {
+        let p = self.path(GEN_HINT);
+        if !self.fs.exists(&p) {
+            return 0;
+        }
+        self.fs.read(&p, 32).ok().and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse().ok())).unwrap_or(0)
+    }
+
+    /// Записать новый файл с проверкой: 1) временный файл со сбросом на диск; 2) чтение
+    /// обратно и расшифровка; 3) сдвиг истории; 4) замена `vault.atv`; 5) `vault.gen`.
+    fn commit_main(&mut self, file: &[u8], keys: &VaultKeys, generation: u64) -> Result<SaveReport, VaultError> {
+        let mut report = SaveReport { generation, ..Default::default() };
+        let tmp = self.path(MAIN_TMP);
+        let main = self.path(MAIN);
+        let delays = self.retry_delays;
+        if let Err(e) = retry(&mut self.fs, &delays, "запись vault.atv.tmp", |fs| fs.write_synced(&tmp, file)) {
+            let _ = self.fs.remove(&tmp);
+            return Err(e);
+        }
+        let verified = match retry(&mut self.fs, &delays, "чтение vault.atv.tmp", |fs| fs.read(&tmp, MAX_FILE)) {
+            Ok(back) => back == file && format::decode_file(&back, keys).is_ok(),
+            Err(_) => false,
+        };
+        if !verified {
+            let _ = self.fs.remove(&tmp);
+            return Err(VaultError::Format("записанный файл не совпал при проверке"));
+        }
+        report.backup_copied = self.shift_backups(&mut report.notes);
+        // При ошибке здесь проверенный vault.atv.tmp остаётся: при запуске он будет доведён (Д18).
+        retry(&mut self.fs, &delays, "замена vault.atv", |fs| fs.rename_replace(&tmp, &main))?;
+        match self.write_gen_hint(generation) {
+            Ok(()) => report.gen_hint_written = true,
+            Err(_) => report.notes.push("vault.gen не обновлён (подсказка)"),
+        }
+        Ok(report)
+    }
+
+    /// Сохранить текущее состояние как новое поколение.
+    pub fn save(&mut self) -> Result<SaveReport, VaultError> {
+        let generation = self.generation.checked_add(1).ok_or(VaultError::Limit("поколение"))?;
+        let file = encode(&mut *self.rng, &mut self.known_index_nonces, self.vault_id, &self.index, self.epoch, &self.keys, generation)?;
+        let keys = VaultKeys::derive(self.ring.key(self.epoch).ok_or(VaultError::KeyMissing(self.epoch))?, &self.vault_id);
+        let report = self.commit_main(&file, &keys, generation)?;
+        self.generation = generation;
+        Ok(report)
+    }
+
+    /// Открыть хранилище: проверка и восстановление по фактическому состоянию файлов (Д18).
+    pub fn open(fs: F, mut ring_store: R, dir: PathBuf, rng: Box<dyn RandomSource>) -> Result<(Self, OpenReport), VaultError> {
+        let ring = ring_store.load()?.ok_or(VaultError::Keyring("набора ключей нет"))?;
+        let vault_id = ring.vault_id;
+        let placeholder = VaultKeys::derive(ring.keys.first().map(|(_, k)| k).ok_or(VaultError::Keyring("набор ключей пуст"))?, &vault_id);
+        let mut v = Vault {
+            fs,
+            ring_store,
+            ring,
+            dir,
+            rng,
+            vault_id,
+            epoch: 0,
+            generation: 0,
+            keys: placeholder,
+            index: Index::default(),
+            known_index_nonces: Vec::new(),
+            retry_delays: DEFAULT_DELAYS,
+        };
+        let report = v.recover_and_load()?;
+        Ok((v, report))
+    }
+
+    /// Для тестов: открыть с нулевыми паузами повторов.
+    #[cfg(test)]
+    fn open_fast(fs: F, mut rs: R, dir: PathBuf, rng: Box<dyn RandomSource>) -> Result<(Self, OpenReport), VaultError> {
+        let r = rs.load()?.ok_or(VaultError::Keyring("набора ключей нет"))?;
+        let vault_id = r.vault_id;
+        let placeholder = VaultKeys::derive(&r.keys[0].1, &vault_id);
+        let mut v = Vault {
+            fs,
+            ring_store: rs,
+            ring: r,
+            dir,
+            rng,
+            vault_id,
+            epoch: 0,
+            generation: 0,
+            keys: placeholder,
+            index: Index::default(),
+            known_index_nonces: Vec::new(),
+            retry_delays: [Duration::ZERO; 3],
+        };
+        let report = v.recover_and_load()?;
+        Ok((v, report))
+    }
+
+    fn recover_and_load(&mut self) -> Result<OpenReport, VaultError> {
+        let mut report = OpenReport::default();
+        let delays = self.retry_delays;
+        let main_p = self.path(MAIN);
+        let tmp_p = self.path(MAIN_TMP);
+
+        // 1. Основной файл и незавершённое сохранение.
+        let mut main = self.read_file(MAIN);
+        if let ReadOutcome::Io(e) = &main {
+            return Err(e.clone());
+        }
+        if let ReadOutcome::KeyMissing(e) = &main {
+            let e = *e;
+            // Д9: это не повреждение. Ничего не переименовывается и не создаётся.
+            return Err(VaultError::KeyMissing(e));
+        }
+        match self.read_file(MAIN_TMP) {
+            ReadOutcome::Ok(th, tidx) => {
+                let newer = match &main {
+                    ReadOutcome::Ok(mh, _) => th.generation > mh.generation,
+                    _ => true,
+                };
+                if newer {
+                    if matches!(main, ReadOutcome::Corrupt) {
+                        self.rename_corrupt(MAIN, &mut report);
+                    }
+                    let mut notes = Vec::new();
+                    self.shift_backups(&mut notes);
+                    retry(&mut self.fs, &delays, "доведение vault.atv.tmp", |fs| fs.rename_replace(&tmp_p, &main_p))?;
+                    report.promoted_tmp = true;
+                    main = ReadOutcome::Ok(th, tidx);
+                } else {
+                    let _ = self.fs.remove(&tmp_p);
+                }
+            }
+            ReadOutcome::Missing => {}
+            _ => {
+                let _ = self.fs.remove(&tmp_p);
+            }
+        }
+        for t in ["vault.atv.1.tmp", "vault.atv.2.tmp", "vault.atv.3.tmp", "vault.gen.tmp"] {
+            let p = self.path(t);
+            if self.fs.exists(&p) {
+                let _ = self.fs.remove(&p);
+            }
+        }
+
+        // 2. Основной файл не открылся — прошлые версии по порядку.
+        let (header, index) = match main {
+            ReadOutcome::Ok(h, i) => (h, i),
+            other => {
+                let main_missing = matches!(other, ReadOutcome::Missing);
+                if matches!(other, ReadOutcome::Corrupt) {
+                    self.rename_corrupt(MAIN, &mut report);
+                }
+                let mut found = None;
+                let mut any_gen_present = false;
+                for g in GENS {
+                    match self.read_file(g) {
+                        ReadOutcome::Ok(h, i) => {
+                            found = Some((g, h, i));
+                            break;
+                        }
+                        ReadOutcome::Missing => {}
+                        ReadOutcome::Corrupt => {
+                            any_gen_present = true;
+                            self.rename_corrupt(g, &mut report);
+                        }
+                        ReadOutcome::KeyMissing(e) => return Err(VaultError::KeyMissing(e)),
+                        ReadOutcome::Io(e) => return Err(e),
+                    }
+                }
+                match found {
+                    Some((g, h, i)) => {
+                        let gp = self.path(g);
+                        retry(&mut self.fs, &delays, "восстановление: копия", |fs| fs.copy_synced(&gp, &tmp_p))?;
+                        retry(&mut self.fs, &delays, "восстановление: замена", |fs| fs.rename_replace(&tmp_p, &main_p))?;
+                        report.recovered_from = Some(g);
+                        (h, i)
+                    }
+                    None if main_missing && !any_gen_present && report.renamed_corrupt.is_empty() && self.ring.keys.len() == 1 && self.ring.rotating == 0 => {
+                        // Набор ключей есть, файлов нет совсем (сбой при создании или файлы удалены
+                        // вручную). Данных терять нечего; создаём пустое и сообщаем.
+                        let epoch = self.ring.keys[0].0;
+                        self.epoch = epoch;
+                        self.keys = VaultKeys::derive(&self.ring.keys[0].1, &self.vault_id);
+                        self.generation = 0;
+                        self.save()?;
+                        report.initialized_empty = true;
+                        report.generation = self.generation;
+                        report.epoch = self.epoch;
+                        return Ok(report);
+                    }
+                    None => return Err(VaultError::NoReadableVault),
+                }
+            }
+        };
+        self.epoch = header.epoch;
+        self.generation = header.generation;
+        self.keys = VaultKeys::derive(self.ring.key(header.epoch).ok_or(VaultError::KeyMissing(header.epoch))?, &self.vault_id);
+        self.index = index;
+
+        // 3. Подсказка vault.gen (Д13).
+        let hint = self.read_gen_hint();
+        if report.recovered_from.is_none() && hint > self.generation {
+            report.rollback_warning = true;
+        }
+        if hint < self.generation {
+            let _ = self.write_gen_hint(self.generation);
+        }
+
+        // 4. Известные nonce индекса (Д16, п. 2).
+        self.known_index_nonces.clear();
+        for name in [MAIN, GENS[0], GENS[1], GENS[2]] {
+            if let Some(n) = self.header_nonce(name) {
+                self.known_index_nonces.push(n);
+            }
+        }
+
+        // 5. Незавершённая ротация (Д3).
+        if self.ring.rotating != 0 {
+            match self.finish_rotation() {
+                Ok(_) => report.rotation_resumed = true,
+                Err(e) => report.rotation_pending = Some(e),
+            }
+        }
+        report.generation = self.generation;
+        report.epoch = self.epoch;
+        Ok(report)
+    }
+
+    // ---------- Записи ----------
+
+    pub fn len(&self) -> usize {
+        self.index.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.entries.is_empty()
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Список записей без паролей.
+    pub fn entries(&self) -> Vec<EntryMeta> {
+        self.index
+            .entries
+            .iter()
+            .map(|e| EntryMeta {
+                id: e.id,
+                origin: e.origin.clone(),
+                username: e.username.clone(),
+                note: e.note.clone(),
+                created: e.created,
+                updated: e.updated,
+                history_len: e.history.len(),
+            })
+            .collect()
+    }
+
+    fn find(&self, id: EntryId) -> Result<usize, VaultError> {
+        self.index.entries.iter().position(|e| e.id == id).ok_or(VaultError::NotFound)
+    }
+
+    /// Новая запись в памяти. На диск — через [`Vault::save`].
+    pub fn add_entry(&mut self, origin: &str, username: &str, note: &str, password: &[u8], now: u64) -> Result<EntryId, VaultError> {
+        if origin.is_empty() {
+            return Err(VaultError::Format("пустой сайт"));
+        }
+        check_len(origin, MAX_ORIGIN, "длина сайта")?;
+        check_len(username, MAX_USERNAME, "длина логина")?;
+        check_len(note, MAX_NOTE, "длина заметки")?;
+        if password.len() > MAX_PASSWORD {
+            return Err(VaultError::Limit("длина пароля"));
+        }
+        if self.index.entries.len() >= format::MAX_ENTRIES {
+            return Err(VaultError::Limit("число записей"));
+        }
+        let id = loop {
+            let mut b = [0u8; 16];
+            self.rng.fill(&mut b)?;
+            if !self.index.entries.iter().any(|e| e.id.0 == b) {
+                break EntryId(b);
+            }
+        };
+        let k = self.keys.entry_key(&self.vault_id, &id.0);
+        let nonce = fresh_nonce(&mut *self.rng, &[])?;
+        let ct = crypto::seal(&k, &nonce, password, &secret_aad(&self.vault_id, &id.0, origin, 0, 0))?;
+        self.index.entries.push(Entry {
+            id,
+            origin: origin.to_string(),
+            username: username.to_string(),
+            note: note.to_string(),
+            created: now,
+            updated: now,
+            secret_rev: 0,
+            secret: Sealed { nonce, ct, rev: 0 },
+            history: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    /// Текущий пароль записи. Ключ записи живёт только внутри этого вызова.
+    pub fn reveal(&self, id: EntryId) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let e = &self.index.entries[self.find(id)?];
+        let k = self.keys.entry_key(&self.vault_id, &e.id.0);
+        crypto::open(&k, &e.secret.nonce, &e.secret.ct, &secret_aad(&self.vault_id, &e.id.0, &e.origin, 0, e.secret_rev))
+    }
+
+    /// Пароль из истории: слот 1 — последний прежний.
+    pub fn reveal_history(&self, id: EntryId, slot: usize) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let e = &self.index.entries[self.find(id)?];
+        let s = e.history.get(slot.wrapping_sub(1)).ok_or(VaultError::NotFound)?;
+        let k = self.keys.entry_key(&self.vault_id, &e.id.0);
+        crypto::open(&k, &s.nonce, &s.ct, &secret_aad(&self.vault_id, &e.id.0, &e.origin, slot as u8, s.rev))
+    }
+
+    /// Сменить пароль: прежний уходит в историю (слот 1), история сдвигается, лишнее отбрасывается.
+    pub fn set_password(&mut self, id: EntryId, password: &[u8], now: u64) -> Result<(), VaultError> {
+        if password.len() > MAX_PASSWORD {
+            return Err(VaultError::Limit("длина пароля"));
+        }
+        let i = self.find(id)?;
+        let vault_id = self.vault_id;
+        let e = &self.index.entries[i];
+        let k = self.keys.entry_key(&vault_id, &e.id.0);
+        let new_rev = e.secret_rev.checked_add(1).ok_or(VaultError::Limit("ревизия пароля"))?;
+        // Расшифровать всё, что остаётся (это же проверка целостности перед изменением).
+        let mut plain: Vec<(Zeroizing<Vec<u8>>, u32)> = Vec::with_capacity(MAX_HISTORY);
+        plain.push((crypto::open(&k, &e.secret.nonce, &e.secret.ct, &secret_aad(&vault_id, &e.id.0, &e.origin, 0, e.secret_rev))?, e.secret_rev));
+        for (j, s) in e.history.iter().enumerate() {
+            plain.push((crypto::open(&k, &s.nonce, &s.ct, &secret_aad(&vault_id, &e.id.0, &e.origin, j as u8 + 1, s.rev))?, s.rev));
+        }
+        plain.truncate(MAX_HISTORY);
+        // Новые nonce не совпадают ни с одним nonce этой записи (Д16, п. 1).
+        let mut used: Vec<[u8; NONCE_LEN]> = std::iter::once(e.secret.nonce).chain(e.history.iter().map(|s| s.nonce)).collect();
+        let origin = e.origin.clone();
+        let mut seal = |pt: &[u8], slot: u8, rev: u32| -> Result<Sealed, VaultError> {
+            let nonce = fresh_nonce(&mut *self.rng, &used)?;
+            used.push(nonce);
+            Ok(Sealed { nonce, ct: crypto::seal(&k, &nonce, pt, &secret_aad(&vault_id, &id.0, &origin, slot, rev))?, rev })
+        };
+        let secret = seal(password, 0, new_rev)?;
+        let history = plain.iter().enumerate().map(|(j, (pt, rev))| seal(pt, j as u8 + 1, *rev)).collect::<Result<Vec<_>, _>>()?;
+        let e = &mut self.index.entries[i];
+        e.secret = secret;
+        e.history = history;
+        e.secret_rev = new_rev;
+        e.updated = now;
+        Ok(())
+    }
+
+    /// Изменить сайт, логин, заметку. Смена сайта перезапечатывает пароли: сайт входит в AAD (Д11).
+    pub fn update_entry(&mut self, id: EntryId, origin: &str, username: &str, note: &str, now: u64) -> Result<(), VaultError> {
+        if origin.is_empty() {
+            return Err(VaultError::Format("пустой сайт"));
+        }
+        check_len(origin, MAX_ORIGIN, "длина сайта")?;
+        check_len(username, MAX_USERNAME, "длина логина")?;
+        check_len(note, MAX_NOTE, "длина заметки")?;
+        let i = self.find(id)?;
+        let vault_id = self.vault_id;
+        if self.index.entries[i].origin != origin {
+            let e = &self.index.entries[i];
+            let k = self.keys.entry_key(&vault_id, &e.id.0);
+            let mut used: Vec<[u8; NONCE_LEN]> = std::iter::once(e.secret.nonce).chain(e.history.iter().map(|s| s.nonce)).collect();
+            let mut reseal = |s: &Sealed, slot: u8| -> Result<Sealed, VaultError> {
+                let pt = crypto::open(&k, &s.nonce, &s.ct, &secret_aad(&vault_id, &id.0, &e.origin, slot, s.rev))?;
+                let nonce = fresh_nonce(&mut *self.rng, &used)?;
+                used.push(nonce);
+                Ok(Sealed { nonce, ct: crypto::seal(&k, &nonce, &pt, &secret_aad(&vault_id, &id.0, origin, slot, s.rev))?, rev: s.rev })
+            };
+            let secret = reseal(&e.secret, 0)?;
+            let history = e.history.iter().enumerate().map(|(j, s)| reseal(s, j as u8 + 1)).collect::<Result<Vec<_>, _>>()?;
+            let e = &mut self.index.entries[i];
+            e.secret = secret;
+            e.history = history;
+        }
+        let e = &mut self.index.entries[i];
+        e.origin = origin.to_string();
+        e.username = username.to_string();
+        e.note = note.to_string();
+        e.updated = now;
+        Ok(())
+    }
+
+    /// Убрать запись из индекса. Копии в `.1`–`.3` и резервных копиях остаются (Д5);
+    /// их очистка — отдельная операция более поздних шагов.
+    pub fn remove_entry(&mut self, id: EntryId) -> Result<(), VaultError> {
+        let i = self.find(id)?;
+        self.index.entries.remove(i);
+        Ok(())
+    }
+
+    // ---------- Ротация (Д3) ----------
+
+    /// Сменить ключ хранилища. Шаг 1 протокола — сохранить новый ключ в наборе ключей до
+    /// того, как им зашифрован хоть один файл.
+    pub fn rotate(&mut self) -> Result<RotateReport, VaultError> {
+        if self.ring.rotating != 0 {
+            return self.finish_rotation();
+        }
+        let new_epoch = self.ring.max_epoch().checked_add(1).ok_or(VaultError::Limit("эпоха"))?;
+        let root = RootKey::generate(&mut *self.rng)?;
+        let mut ring = self.ring.clone();
+        ring.keys.push((new_epoch, root));
+        ring.rotating = new_epoch;
+        self.ring_store.store(&ring)?;
+        self.ring = ring;
+        self.finish_rotation()
+    }
+
+    /// Шаги 2–5 протокола. Безопасно вызывать повторно: каждый шаг проверяет, сделан ли он.
+    fn finish_rotation(&mut self) -> Result<RotateReport, VaultError> {
+        let target = self.ring.rotating;
+        let mut report = RotateReport { from_epoch: self.epoch, to_epoch: target, ..Default::default() };
+        let new_root = self.ring.key(target).ok_or(VaultError::KeyMissing(target))?.clone();
+        let delays = self.retry_delays;
+
+        // Шаги 2–3: текущее хранилище на новый ключ (обычная запись с проверкой, Д13).
+        if self.epoch != target {
+            let new_keys = VaultKeys::derive(&new_root, &self.vault_id);
+            let resealed = reseal_index(&self.index, &self.keys, &new_keys, &self.vault_id, &mut *self.rng)?;
+            let generation = self.generation.checked_add(1).ok_or(VaultError::Limit("поколение"))?;
+            let file = encode(&mut *self.rng, &mut self.known_index_nonces, self.vault_id, &resealed, target, &new_keys, generation)?;
+            self.commit_main(&file, &new_keys, generation)?;
+            self.index = resealed;
+            self.keys = new_keys;
+            self.epoch = target;
+            self.generation = generation;
+        }
+
+        // Шаг 4: прошлые версии — каждая отдельно, с проверкой.
+        let mut referenced = vec![target];
+        for g in GENS {
+            match self.read_file(g) {
+                ReadOutcome::Ok(h, idx) if h.epoch != target => {
+                    let old_root = self.ring.key(h.epoch).ok_or(VaultError::KeyMissing(h.epoch))?.clone();
+                    let old_keys = VaultKeys::derive(&old_root, &self.vault_id);
+                    let new_keys = VaultKeys::derive(&new_root, &self.vault_id);
+                    let resealed = reseal_index(&idx, &old_keys, &new_keys, &self.vault_id, &mut *self.rng)?;
+                    let file = encode(&mut *self.rng, &mut self.known_index_nonces, self.vault_id, &resealed, target, &new_keys, h.generation)?;
+                    let tmp = self.path(&format!("{g}.tmp"));
+                    let dst = self.path(g);
+                    retry(&mut self.fs, &delays, "ротация: запись прошлой версии", |fs| fs.write_synced(&tmp, &file))?;
+                    let back = retry(&mut self.fs, &delays, "ротация: чтение прошлой версии", |fs| fs.read(&tmp, MAX_FILE))?;
+                    if back != file || format::decode_file(&back, &new_keys).is_err() {
+                        let _ = self.fs.remove(&tmp);
+                        return Err(VaultError::Format("перезапечатанная версия не совпала при проверке"));
+                    }
+                    retry(&mut self.fs, &delays, "ротация: замена прошлой версии", |fs| fs.rename_replace(&tmp, &dst))?;
+                    report.generations_resealed += 1;
+                }
+                ReadOutcome::Ok(..) | ReadOutcome::Missing => {}
+                ReadOutcome::Corrupt => report.notes.push("повреждённая прошлая версия пропущена"),
+                ReadOutcome::KeyMissing(e) => return Err(VaultError::KeyMissing(e)),
+                ReadOutcome::Io(e) => return Err(e),
+            }
+        }
+        // Какие эпохи ещё нужны: только по факту, по заголовкам файлов на диске.
+        for name in [MAIN, GENS[0], GENS[1], GENS[2]] {
+            let p = self.path(name);
+            if self.fs.exists(&p) {
+                if let Ok(b) = self.fs.read(&p, MAX_FILE) {
+                    if let Ok(h) = Header::parse(&b) {
+                        if !referenced.contains(&h.epoch) {
+                            referenced.push(h.epoch);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Шаг 5: убрать ключи, на которые больше никто не ссылается, и снять признак ротации.
+        let mut ring = self.ring.clone();
+        report.old_keys_removed = ring.keys.iter().map(|(e, _)| *e).filter(|e| !referenced.contains(e)).collect();
+        ring.keys.retain(|(e, _)| referenced.contains(e));
+        ring.rotating = 0;
+        self.ring_store.store(&ring)?;
+        self.ring = ring;
+        Ok(report)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index_mut(&mut self) -> &mut Index {
+        &mut self.index
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ring(&self) -> &Keyring {
+        &self.ring
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testkit {
+    //! Файловая система в памяти с имитацией сбоев. Доказывает правильность логики Atom
+    //! при любых исходах операций, но НЕ поведение NTFS при настоящем отключении питания.
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Crash {
+        /// Операция N не выполнена, процесс остановлен.
+        Before,
+        /// Операция N выполнена, процесс остановлен сразу после неё.
+        After,
+        /// Неатомарный исход (то, чего атомарная ФС дать не должна): цель — половина данных.
+        TornTruncate,
+        /// Цель заполнена нулями.
+        TornZero,
+        /// Переименование: старая цель удалена, новая не появилась (источник остался).
+        TornMissing,
+        /// Переименование: цель записана, источник не удалён (оба имени есть).
+        TornBoth,
+    }
+
+    /// Постоянная или временная ошибка на операции с файлом, имя которого кончается на `name`.
+    #[derive(Clone, Debug)]
+    pub struct Rule {
+        pub op: &'static str,
+        pub name: &'static str,
+        pub code: i32,
+        pub times: usize,
+    }
+
+    pub type Files = Rc<RefCell<BTreeMap<PathBuf, Vec<u8>>>>;
+
+    #[derive(Clone, Default)]
+    pub struct MemFs {
+        pub files: Files,
+        pub ops: usize,
+        pub crash_at: Option<(usize, Crash)>,
+        pub crashed: bool,
+        pub rules: Vec<Rule>,
+    }
+
+    impl MemFs {
+        pub fn new() -> Self {
+            MemFs::default()
+        }
+        /// Та же «диск», чистое состояние процесса (перезапуск).
+        pub fn restart(&self) -> Self {
+            MemFs { files: self.files.clone(), ..Default::default() }
+        }
+        /// Независимая копия диска.
+        pub fn snapshot(&self) -> Files {
+            Rc::new(RefCell::new(self.files.borrow().clone()))
+        }
+        fn crash_err() -> io::Error {
+            io::Error::other("тестовый сбой: процесс остановлен")
+        }
+        /// Учёт операции: сбой или ошибка по правилу.
+        fn begin(&mut self, op: &'static str, path: &Path) -> io::Result<Option<Crash>> {
+            if self.crashed {
+                return Err(Self::crash_err());
+            }
+            let n = self.ops;
+            self.ops += 1;
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            for r in self.rules.iter_mut() {
+                if r.op == op && name.ends_with(r.name) && r.times > 0 {
+                    r.times -= 1;
+                    return Err(io::Error::from_raw_os_error(r.code));
+                }
+            }
+            match self.crash_at {
+                Some((at, mode)) if at == n => {
+                    self.crashed = true;
+                    if mode == Crash::Before {
+                        return Err(Self::crash_err());
+                    }
+                    Ok(Some(mode))
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+
+    impl FsOps for MemFs {
+        fn read(&mut self, path: &Path, max: u64) -> io::Result<Vec<u8>> {
+            let c = self.begin("read", path)?;
+            let r = self.files.borrow().get(path).cloned().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound));
+            if c.is_some() {
+                return Err(Self::crash_err());
+            }
+            let b = r?;
+            if b.len() as u64 > max {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "больше предела"));
+            }
+            Ok(b)
+        }
+        fn write_synced(&mut self, path: &Path, data: &[u8]) -> io::Result<()> {
+            let c = self.begin("write", path)?;
+            let stored = match c {
+                Some(Crash::TornTruncate) | Some(Crash::TornMissing) | Some(Crash::TornBoth) => data[..data.len() / 2].to_vec(),
+                Some(Crash::TornZero) => vec![0; data.len()],
+                _ => data.to_vec(),
+            };
+            self.files.borrow_mut().insert(path.to_path_buf(), stored);
+            if c.is_some() {
+                return Err(Self::crash_err());
+            }
+            Ok(())
+        }
+        fn copy_synced(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            let c = self.begin("copy", to)?;
+            let src = self.files.borrow().get(from).cloned().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            let stored = match c {
+                Some(Crash::TornTruncate) | Some(Crash::TornMissing) | Some(Crash::TornBoth) => src[..src.len() / 2].to_vec(),
+                Some(Crash::TornZero) => vec![0; src.len()],
+                _ => src,
+            };
+            self.files.borrow_mut().insert(to.to_path_buf(), stored);
+            if c.is_some() {
+                return Err(Self::crash_err());
+            }
+            Ok(())
+        }
+        fn rename_replace(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            let c = self.begin("rename", from)?;
+            let mut files = self.files.borrow_mut();
+            let src = files.get(from).cloned().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            match c {
+                None | Some(Crash::After) => {
+                    files.remove(from);
+                    files.insert(to.to_path_buf(), src);
+                }
+                Some(Crash::TornTruncate) => {
+                    files.remove(from);
+                    files.insert(to.to_path_buf(), src[..src.len() / 2].to_vec());
+                }
+                Some(Crash::TornZero) => {
+                    files.remove(from);
+                    files.insert(to.to_path_buf(), vec![0; src.len()]);
+                }
+                Some(Crash::TornMissing) => {
+                    files.remove(to);
+                }
+                Some(Crash::TornBoth) => {
+                    files.insert(to.to_path_buf(), src);
+                }
+                Some(Crash::Before) => unreachable!(),
+            }
+            drop(files);
+            if c.is_some() {
+                return Err(Self::crash_err());
+            }
+            Ok(())
+        }
+        fn remove(&mut self, path: &Path) -> io::Result<()> {
+            let c = self.begin("remove", path)?;
+            self.files.borrow_mut().remove(path);
+            if c.is_some() {
+                return Err(Self::crash_err());
+            }
+            Ok(())
+        }
+        fn exists(&mut self, path: &Path) -> bool {
+            self.files.borrow().contains_key(path)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testkit::*;
+    use super::*;
+    use crate::vault::crypto::tests::ScriptRng;
+    use crate::vault::testing::MemKeyring;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type V = Vault<MemFs, MemKeyring>;
+
+    fn dir() -> PathBuf {
+        PathBuf::from("/vault")
+    }
+
+    fn rng() -> Box<dyn RandomSource> {
+        Box::new(crate::vault::OsRandom)
+    }
+
+    fn new_vault(fs: &MemFs, ring: &MemKeyring) -> V {
+        let mut v = V::create(fs.clone(), ring.clone(), dir(), rng()).unwrap();
+        v.retry_delays = [Duration::ZERO; 3];
+        v
+    }
+
+    fn reopen(fs: &MemFs, ring: &MemKeyring) -> Result<(V, OpenReport), VaultError> {
+        V::open_fast(fs.restart(), MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), ..Default::default() }, dir(), rng())
+    }
+
+    /// Ожидаемые данные: (сайт, логин, пароль).
+    fn content(v: &V) -> Vec<(String, String, Vec<u8>)> {
+        let mut out: Vec<_> = v.entries().into_iter().map(|m| (m.origin.clone(), m.username.clone(), v.reveal(m.id).unwrap().to_vec())).collect();
+        out.sort();
+        out
+    }
+
+    fn deep(ring: &MemKeyring) -> MemKeyring {
+        MemKeyring { saved: Rc::new(RefCell::new(ring.saved.borrow().clone())), stores: Rc::new(RefCell::new(0)), ..Default::default() }
+    }
+
+    fn names(fs: &MemFs) -> Vec<String> {
+        fs.files.borrow().keys().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect()
+    }
+
+    #[test]
+    fn create_add_save_reopen() {
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let mut v = new_vault(&fs, &ring);
+        let a = v.add_entry("https://a.example", "alice", "", b"pw-a", 1).unwrap();
+        v.add_entry("https://b.example", "bob", "note", b"pw-b", 1).unwrap();
+        v.save().unwrap();
+        let (v2, rep) = reopen(&fs, &ring).unwrap();
+        assert_eq!(content(&v2), content(&v));
+        assert_eq!(rep.generation, 2);
+        assert!(!rep.rollback_warning);
+        assert_eq!(&v2.reveal(a).unwrap()[..], b"pw-a");
+    }
+
+    #[test]
+    fn history_and_revisions() {
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let mut v = new_vault(&fs, &ring);
+        let id = v.add_entry("https://a.example", "alice", "", b"p0", 1).unwrap();
+        for i in 1..=7u8 {
+            v.set_password(id, format!("p{i}").as_bytes(), 2).unwrap();
+        }
+        assert_eq!(&v.reveal(id).unwrap()[..], b"p7");
+        assert_eq!(v.entries()[0].history_len, 5);
+        for slot in 1..=5 {
+            assert_eq!(&v.reveal_history(id, slot).unwrap()[..], format!("p{}", 7 - slot).as_bytes());
+        }
+        v.save().unwrap();
+        let (v2, _) = reopen(&fs, &ring).unwrap();
+        assert_eq!(&v2.reveal_history(id, 5).unwrap()[..], b"p2");
+        // Смена сайта: пароли перезапечатаны под новый AAD и читаются.
+        let mut v2 = v2;
+        v2.update_entry(id, "https://new.example", "alice2", "n", 3).unwrap();
+        assert_eq!(&v2.reveal(id).unwrap()[..], b"p7");
+        assert_eq!(&v2.reveal_history(id, 1).unwrap()[..], b"p6");
+    }
+
+    #[test]
+    fn ciphertexts_cannot_be_moved() {
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let mut v = new_vault(&fs, &ring);
+        let a = v.add_entry("https://a.example", "alice", "", b"pw-a", 1).unwrap();
+        let b = v.add_entry("https://a.example", "bob", "", b"pw-b", 1).unwrap();
+        v.set_password(a, b"pw-a2", 2).unwrap();
+        let (ia, ib) = (0, 1);
+        // Между записями (тот же сайт — разделяет ключ записи).
+        let sa = v.index_mut().entries[ia].secret.clone();
+        let sb = v.index_mut().entries[ib].secret.clone();
+        v.index_mut().entries[ia].secret = sb.clone();
+        assert_eq!(v.reveal(a), Err(VaultError::Auth));
+        v.index_mut().entries[ia].secret = sa.clone();
+        // Тот же шифротекст, но AAD «правильный» для чужой записи: ключ другой — не откроется.
+        let k_b = v.keys.entry_key(&v.vault_id, &b.0);
+        let aad_a = secret_aad(&v.vault_id, &a.0, "https://a.example", 0, sa.rev);
+        assert_eq!(crypto::open(&k_b, &sa.nonce, &sa.ct, &aad_a), Err(VaultError::Auth));
+        // Текущий ↔ история.
+        let h1 = v.index_mut().entries[ia].history[0].clone();
+        v.index_mut().entries[ia].secret = Sealed { rev: sa.rev, ..h1.clone() };
+        assert_eq!(v.reveal(a), Err(VaultError::Auth));
+        v.index_mut().entries[ia].secret = sa.clone();
+        // Прежний шифротекст на место текущего (старая ревизия).
+        v.index_mut().entries[ia].secret = Sealed { rev: sa.rev, ..h1 };
+        assert_eq!(v.reveal(a), Err(VaultError::Auth));
+        v.index_mut().entries[ia].secret = sa;
+        // Другой сайт.
+        v.index_mut().entries[ia].origin = "https://evil.example".into();
+        assert_eq!(v.reveal(a), Err(VaultError::Auth));
+        // Шифротекст из другого хранилища.
+        let fs2 = MemFs::new();
+        let ring2 = MemKeyring::default();
+        let mut other = new_vault(&fs2, &ring2);
+        let o = other.add_entry("https://a.example", "alice", "", b"x", 1).unwrap();
+        let foreign = other.index_mut().entries[0].secret.clone();
+        let _ = o;
+        v.index_mut().entries[ia].origin = "https://a.example".into();
+        v.index_mut().entries[ia].secret = foreign;
+        assert_eq!(v.reveal(a), Err(VaultError::Auth));
+    }
+
+    #[test]
+    fn foreign_key_cannot_open_file() {
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let mut v = new_vault(&fs, &ring);
+        v.add_entry("https://a.example", "a", "", b"p", 1).unwrap();
+        v.save().unwrap();
+        // Подменить ключ эпохи 1 в наборе на чужой: файл не откроется как повреждённый? Нет —
+        // при чужом ключе тег не сходится; это «повреждение», файл переименовывается, не удаляется.
+        let mut r = ring.saved.borrow().clone().unwrap();
+        r.keys[0].1 = RootKey::from_bytes([9u8; 32]);
+        let other = MemKeyring::default();
+        *other.saved.borrow_mut() = Some(r);
+        let before = fs.files.borrow().len();
+        let res = V::open_fast(fs.restart(), other, dir(), rng());
+        assert_eq!(res.unwrap_err(), VaultError::NoReadableVault);
+        assert_eq!(fs.files.borrow().len(), before, "ни один файл не удалён");
+        assert!(names(&fs).iter().any(|n| n.contains(".corrupt-")));
+    }
+
+    #[test]
+    fn key_missing_is_not_corruption() {
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let mut v = new_vault(&fs, &ring);
+        v.save().unwrap();
+        let mut r = ring.saved.borrow().clone().unwrap();
+        r.keys[0].0 = 7; // ключа эпохи 1 нет
+        let other = MemKeyring::default();
+        *other.saved.borrow_mut() = Some(r);
+        let snap = fs.snapshot();
+        assert_eq!(V::open_fast(fs.restart(), other, dir(), rng()).unwrap_err(), VaultError::KeyMissing(1));
+        assert_eq!(*fs.files.borrow(), *snap.borrow(), "файлы не тронуты");
+    }
+
+    #[test]
+    fn nonce_repeats_are_rejected() {
+        // Д16, п. 1: генератор дважды отдаёт nonce, уже занятый в записи.
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let mut v = new_vault(&fs, &ring);
+        let id = v.add_entry("https://a.example", "a", "", b"p0", 1).unwrap();
+        let taken = v.index_mut().entries[0].secret.nonce;
+        let mut script = ScriptRng::new();
+        script.script = vec![taken.to_vec(), taken.to_vec()];
+        v.rng = Box::new(script);
+        v.set_password(id, b"p1", 2).unwrap();
+        let e = &v.index_mut().entries[0];
+        let all: Vec<_> = std::iter::once(e.secret.nonce).chain(e.history.iter().map(|s| s.nonce)).collect();
+        let mut dedup = all.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(all.len(), dedup.len(), "в записи нет одинаковых nonce");
+        assert!(!all.contains(&taken) || e.history.iter().all(|s| s.nonce != taken) || e.secret.nonce != taken);
+        assert_eq!(&v.reveal(id).unwrap()[..], b"p1");
+        // Д16, п. 2: nonce индекса не повторяет nonce текущего файла.
+        let main_nonce = v.known_index_nonces[0];
+        let mut script = ScriptRng::new();
+        script.script = vec![main_nonce.to_vec()];
+        v.rng = Box::new(script);
+        v.save().unwrap();
+        let bytes = fs.files.borrow().get(&dir().join(MAIN)).cloned().unwrap();
+        assert_ne!(Header::parse(&bytes).unwrap().nonce, main_nonce);
+    }
+
+    #[test]
+    fn rng_failure_changes_nothing() {
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let mut v = new_vault(&fs, &ring);
+        let id = v.add_entry("https://a.example", "a", "", b"p0", 1).unwrap();
+        v.save().unwrap();
+        let snap = fs.snapshot();
+        let mut broken = ScriptRng::new();
+        broken.fail = true;
+        v.rng = Box::new(broken);
+        assert_eq!(v.set_password(id, b"p1", 2), Err(VaultError::Rng));
+        assert_eq!(v.save(), Err(VaultError::Rng));
+        assert_eq!(v.add_entry("https://b.example", "b", "", b"x", 1), Err(VaultError::Rng));
+        assert_eq!(v.rotate(), Err(VaultError::Rng));
+        assert_eq!(*fs.files.borrow(), *snap.borrow(), "на диске ничего не изменилось");
+        assert_eq!(&v.reveal(id).unwrap()[..], b"p0");
+    }
+
+    /// Прогнать действие со сбоем на каждой операции по очереди и проверить, что после
+    /// «перезапуска» хранилище открывается и содержит либо старые, либо новые данные.
+    fn crash_matrix(
+        prepare: impl Fn() -> (MemFs, MemKeyring, Vec<(String, String, Vec<u8>)>),
+        act: impl Fn(&mut V) -> Result<(), VaultError>,
+        mode: Crash,
+    ) -> usize {
+        let (fs0, ring0, old) = prepare();
+        // Сколько операций у действия без сбоя и каков результат.
+        let new = {
+            let fs = MemFs { files: fs0.snapshot(), ..Default::default() };
+            let ring = deep(&ring0);
+            let (mut v, _) = reopen(&fs, &ring).unwrap();
+            act(&mut v).unwrap();
+            content(&v)
+        };
+        let mut n = 0;
+        loop {
+            let files = fs0.snapshot();
+            let ring = deep(&ring0);
+            let fs = MemFs { files: files.clone(), ..Default::default() };
+            let (mut v, _) = reopen(&fs, &ring).unwrap();
+            // Сбой начинается с операции действия: счётчик операций открытия уже учтён.
+            let start = v.fs.ops;
+            v.fs.crash_at = Some((start + n, mode));
+            let r = act(&mut v);
+            let crashed = v.fs.crashed;
+            drop(v);
+            if !crashed {
+                assert!(r.is_ok(), "без сбоя действие должно пройти");
+                return n;
+            }
+            let disk = MemFs { files, ..Default::default() };
+            let (v2, rep) = reopen(&disk, &ring).unwrap_or_else(|e| panic!("{mode:?}, операция {n}: не открылось: {e}"));
+            let got = content(&v2);
+            assert!(got == old || got == new, "{mode:?}, операция {n}: данные не совпали ни со старыми, ни с новыми");
+            assert!(!rep.rollback_warning, "{mode:?}, операция {n}: ложное предупреждение об откате");
+            assert!(!names(&disk).iter().any(|f| f.ends_with(".tmp")), "{mode:?}, операция {n}: остался .tmp: {:?}", names(&disk));
+            assert!(rep.rotation_pending.is_none(), "{mode:?}, операция {n}: ротация не доведена");
+            assert!(v2.ring().rotating == 0);
+            n += 1;
+        }
+    }
+
+    fn prepared() -> (MemFs, MemKeyring, Vec<(String, String, Vec<u8>)>) {
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let mut v = new_vault(&fs, &ring);
+        let a = v.add_entry("https://a.example", "alice", "", b"pw-a", 1).unwrap();
+        v.save().unwrap();
+        v.set_password(a, b"pw-a1", 2).unwrap();
+        v.add_entry("https://b.example", "bob", "", b"pw-b", 2).unwrap();
+        v.save().unwrap();
+        v.add_entry("https://c.example", "carol", "", b"pw-c", 3).unwrap();
+        v.save().unwrap();
+        v.save().unwrap(); // теперь заняты .1, .2, .3
+        let c = content(&v);
+        (fs, ring, c)
+    }
+
+    #[test]
+    fn crash_during_save_at_every_step() {
+        let act = |v: &mut V| -> Result<(), VaultError> {
+            v.add_entry("https://d.example", "dave", "", b"pw-d", 4)?;
+            v.save().map(|_| ())
+        };
+        for mode in [Crash::Before, Crash::After, Crash::TornTruncate, Crash::TornZero, Crash::TornMissing, Crash::TornBoth] {
+            let ops = crash_matrix(prepared, act, mode);
+            println!("сохранение, сбой {mode:?}: проверено точек сбоя {ops}");
+            assert!(ops >= 8, "сохранение — не меньше 8 файловых операций, получено {ops}");
+        }
+    }
+
+    #[test]
+    fn crash_during_rotation_at_every_step() {
+        let act = |v: &mut V| -> Result<(), VaultError> { v.rotate().map(|_| ()) };
+        for mode in [Crash::Before, Crash::After, Crash::TornTruncate, Crash::TornZero, Crash::TornMissing, Crash::TornBoth] {
+            let ops = crash_matrix(prepared, act, mode);
+            println!("ротация, сбой {mode:?}: проверено точек сбоя {ops}");
+            assert!(ops >= 20, "ротация — не меньше 20 файловых операций, получено {ops}");
+        }
+        // Итог ротации без сбоя: все файлы на новой эпохе, старый ключ убран.
+        let (fs, ring, before) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        let rep = v.rotate().unwrap();
+        assert_eq!((rep.from_epoch, rep.to_epoch, rep.generations_resealed), (1, 2, 3));
+        assert_eq!(rep.old_keys_removed, vec![1]);
+        let r = ring.saved.borrow().clone().unwrap();
+        assert_eq!(r.keys.iter().map(|(e, _)| *e).collect::<Vec<_>>(), vec![2]);
+        for name in [MAIN, GENS[0], GENS[1], GENS[2]] {
+            let b = fs.files.borrow().get(&dir().join(name)).cloned().unwrap();
+            assert_eq!(Header::parse(&b).unwrap().epoch, 2, "{name}");
+        }
+        assert_eq!(content(&v), before);
+    }
+
+    #[test]
+    fn keyring_failures_during_rotation() {
+        // Шаг 1: набор ключей не записался — ротации нет, ничего не изменилось.
+        let (fs, ring, before) = prepared();
+        let snap = fs.snapshot();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        let stores = *ring.stores.borrow();
+        v.ring_store.fail_store_at = Some(stores);
+        assert!(v.rotate().is_err());
+        assert_eq!(*fs.files.borrow(), *snap.borrow(), "файлы не тронуты, раз новый ключ не сохранён");
+        assert_eq!(ring.saved.borrow().as_ref().unwrap().rotating, 0);
+        // Шаг 1: записался, но процесс упал сразу после — при открытии ротация доводится.
+        let (fs, ring, before2) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.ring_store.crash_after_store_at = Some(*ring.stores.borrow());
+        assert!(v.rotate().is_err());
+        drop(v);
+        let (v2, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.rotation_resumed);
+        assert_eq!(v2.epoch(), 2);
+        assert_eq!(content(&v2), before2);
+        // Шаг 5: файлы перешифрованы, но итоговый набор не записался — оба ключа остаются,
+        // всё читается, следующая попытка завершает ротацию.
+        let (fs, ring, _) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.ring_store.fail_store_at = Some(*ring.stores.borrow() + 1);
+        assert!(v.rotate().is_err());
+        drop(v);
+        assert_eq!(ring.saved.borrow().as_ref().unwrap().keys.len(), 2);
+        let (v3, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.rotation_resumed);
+        assert_eq!(ring.saved.borrow().as_ref().unwrap().keys.len(), 1);
+        assert_eq!(content(&v3), before);
+    }
+
+    #[test]
+    fn api_errors_at_each_save_step() {
+        // Временные ошибки (32 — файл занят): повтор и успех.
+        let (fs, ring, _) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.tmp", code: 32, times: 2 }, Rule { op: "write", name: "vault.atv.tmp", code: 33, times: 1 }];
+        v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+        assert!(v.save().is_ok());
+        // Диск полон на шаге 1: .tmp удалён, vault.atv прежний, изменения в памяти.
+        let (fs, ring, before) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "write", name: "vault.atv.tmp", code: 112, times: usize::MAX }];
+        v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+        assert!(matches!(v.save(), Err(VaultError::Io { code: Some(112), .. })));
+        assert_eq!(v.len(), 4, "изменение осталось в памяти");
+        drop(v);
+        assert!(!names(&fs).contains(&MAIN_TMP.to_string()));
+        assert_eq!(content(&reopen(&fs, &ring).unwrap().0), before);
+        // Сдвиг .2 → .3 не удаётся (постоянно): сохранение проходит, история не сдвинута.
+        let (fs, ring, _) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.2", code: 5, times: usize::MAX }];
+        v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+        let rep = v.save().unwrap();
+        assert!(!rep.backup_copied && !rep.notes.is_empty());
+        assert_eq!(reopen(&fs, &ring).unwrap().0.len(), 4);
+        // Копия в .1 не удаётся: сохранение проходит.
+        let (fs, ring, _) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "copy", name: "vault.atv.1.tmp", code: 112, times: usize::MAX }];
+        v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+        let rep = v.save().unwrap();
+        assert!(!rep.backup_copied);
+        assert!(!names(&fs).contains(&"vault.atv.1.tmp".to_string()));
+        // Замена vault.atv не удаётся: ошибка, проверенный .tmp остаётся и доводится при запуске.
+        let (fs, ring, _) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.tmp", code: 5, times: usize::MAX }];
+        v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+        let expect = content(&v);
+        assert!(v.save().is_err());
+        assert!(names(&fs).contains(&MAIN_TMP.to_string()));
+        drop(v);
+        let (v2, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.promoted_tmp);
+        assert_eq!(content(&v2), expect);
+        // vault.gen не пишется: сохранение проходит, ложного отката нет.
+        let (fs, ring, _) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "write", name: "vault.gen.tmp", code: 112, times: usize::MAX }];
+        let rep = v.save().unwrap();
+        assert!(!rep.gen_hint_written);
+        assert!(!reopen(&fs, &ring).unwrap().1.rollback_warning);
+    }
+
+    #[test]
+    fn corrupt_files_and_backup_generations() {
+        let (fs, ring, before) = prepared();
+        let total = fs.files.borrow().len();
+        let main = dir().join(MAIN);
+        // Испорчен vault.atv — открывается .1 (на одно сохранение старше), файл переименован.
+        let expect_1 = {
+            let disk = MemFs { files: fs.snapshot(), ..Default::default() };
+            disk.files.borrow_mut().remove(&main);
+            let g1 = dir().join(GENS[0]);
+            let b = disk.files.borrow().get(&g1).cloned().unwrap();
+            disk.files.borrow_mut().insert(main.clone(), b);
+            disk.files.borrow_mut().remove(&g1);
+            content(&reopen(&disk, &ring).unwrap().0)
+        };
+        let mut b = fs.files.borrow().get(&main).cloned().unwrap();
+        let mid = b.len() / 2;
+        b[mid] ^= 0xFF;
+        fs.files.borrow_mut().insert(main.clone(), b);
+        let (v, rep) = reopen(&fs, &ring).unwrap();
+        assert_eq!(rep.recovered_from, Some(GENS[0]));
+        assert_eq!(rep.renamed_corrupt, vec!["vault.atv.corrupt-1".to_string()]);
+        assert_eq!(content(&v), expect_1);
+        let _ = before; // в prepared() последние два сохранения одинаковы по содержимому
+        assert!(fs.files.borrow().len() >= total, "ни один файл не удалён");
+        // Испорчены vault.atv, .1 и .2 — открывается .3.
+        let (fs, ring, _) = prepared();
+        for name in [MAIN, GENS[0], GENS[1]] {
+            fs.files.borrow_mut().get_mut(&dir().join(name)).unwrap()[70] ^= 1;
+        }
+        let (_, rep) = reopen(&fs, &ring).unwrap();
+        assert_eq!(rep.recovered_from, Some(GENS[2]));
+        assert_eq!(rep.renamed_corrupt.len(), 3);
+        // Испорчено всё — ошибка, ничего не удалено, ничего не создано.
+        let (fs, ring, _) = prepared();
+        for name in [MAIN, GENS[0], GENS[1], GENS[2]] {
+            fs.files.borrow_mut().get_mut(&dir().join(name)).unwrap().truncate(10);
+        }
+        let count = fs.files.borrow().len();
+        assert_eq!(reopen(&fs, &ring).unwrap_err(), VaultError::NoReadableVault);
+        assert_eq!(fs.files.borrow().len(), count);
+        // Откат: старая копия положена на место текущей при свежем vault.gen — предупреждение.
+        let (fs, ring, _) = prepared();
+        let old = fs.files.borrow().get(&dir().join(GENS[2])).cloned().unwrap();
+        fs.files.borrow_mut().insert(main, old);
+        let (_, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.rollback_warning);
+        // Посторонний и обрезанный .tmp удаляются, старший целый — доводится.
+        let (fs, ring, before) = prepared();
+        fs.files.borrow_mut().insert(dir().join(MAIN_TMP), vec![1, 2, 3]);
+        fs.files.borrow_mut().insert(dir().join("vault.atv.1.tmp"), vec![1]);
+        let (v, rep) = reopen(&fs, &ring).unwrap();
+        assert!(!rep.promoted_tmp);
+        assert_eq!(content(&v), before);
+        assert!(!names(&fs).iter().any(|n| n.ends_with(".tmp")));
+    }
+
+    #[test]
+    fn crash_while_recovering_at_every_step() {
+        // Состояние: проверенный vault.atv.tmp новее vault.atv (замена не удалась).
+        let make = || {
+            let (fs, ring, old) = prepared();
+            let (mut v, _) = reopen(&fs, &ring).unwrap();
+            v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.tmp", code: 5, times: usize::MAX }];
+            v.add_entry("https://d.example", "d", "", b"pw-d", 4).unwrap();
+            let new = content(&v);
+            assert!(v.save().is_err());
+            (fs, ring, old, new)
+        };
+        for mode in [Crash::Before, Crash::After, Crash::TornTruncate, Crash::TornZero, Crash::TornMissing, Crash::TornBoth] {
+            let mut n = 0;
+            loop {
+                let (fs, ring, old, new) = make();
+                let mut crashing = fs.restart();
+                crashing.crash_at = Some((n, mode));
+                let r = V::open_fast(crashing, MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), ..Default::default() }, dir(), rng());
+                let crashed = match &r {
+                    Ok((v, _)) => v.fs.crashed,
+                    Err(_) => true,
+                };
+                drop(r);
+                if !crashed {
+                    println!("восстановление, сбой {mode:?}: проверено точек сбоя {n}");
+                    break;
+                }
+                let (v2, _) = reopen(&fs, &ring).unwrap_or_else(|e| panic!("{mode:?}, операция {n}: не открылось: {e}"));
+                let got = content(&v2);
+                assert!(got == old || got == new, "{mode:?}, операция {n}: данные не совпали");
+                n += 1;
+            }
+            assert!(n >= 3);
+        }
+    }
+
+    #[test]
+    fn five_thousand_entries() {
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let mut v = new_vault(&fs, &ring);
+        let mut ids = Vec::new();
+        for i in 0..5000 {
+            ids.push(v.add_entry(&format!("https://site{i}.example"), &format!("user{i}"), "", format!("pass-{i}").as_bytes(), 1).unwrap());
+        }
+        let t = std::time::Instant::now();
+        v.save().unwrap();
+        let save_ms = t.elapsed().as_millis();
+        let t = std::time::Instant::now();
+        let (v2, _) = reopen(&fs, &ring).unwrap();
+        let open_ms = t.elapsed().as_millis();
+        assert_eq!(v2.len(), 5000);
+        assert_eq!(&v2.reveal(ids[4321]).unwrap()[..], b"pass-4321");
+        let size = fs.files.borrow().get(&dir().join(MAIN)).unwrap().len();
+        println!("5000 записей: сохранение {save_ms} мс, открытие {open_ms} мс, файл {size} байт");
+        assert!(open_ms < 10_000, "открытие {open_ms} мс");
+    }
+
+    #[test]
+    fn secrets_never_in_debug_errors_or_files() {
+        const PW: &[u8] = b"S3cr3t-P@ss-Unique-4815";
+        const USER: &str = "user-unique-162342";
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let mut v = new_vault(&fs, &ring);
+        let id = v.add_entry("https://a.example", USER, "note-unique-77", PW, 1).unwrap();
+        v.set_password(id, b"Second-Secret-9090", 2).unwrap();
+        v.save().unwrap();
+        let mut texts = vec![
+            format!("{v:?}"),
+            format!("{:?}", v.entries()),
+            format!("{:?}", v.index_mut().entries),
+            format!("{:?}", v.keys),
+            format!("{:?}", ring.saved.borrow()),
+            format!("{:?}", v.save()),
+            format!("{:?}", v.rotate()),
+            format!("{:?}", reopen(&fs, &ring).map(|(_, r)| r)),
+        ];
+        // Ошибки при порче: тег, формат, отказ генератора, ошибки файлов.
+        v.index_mut().entries[0].origin = "https://x.example".into();
+        let e1 = v.reveal(id).unwrap_err();
+        let mut broken = ScriptRng::new();
+        broken.fail = true;
+        v.rng = Box::new(broken);
+        let e2 = v.save().unwrap_err();
+        v.fs.rules = vec![Rule { op: "write", name: "vault.atv.tmp", code: 112, times: usize::MAX }];
+        for e in [e1, e2, VaultError::Io { step: "x", kind: io::ErrorKind::Other, code: Some(112) }] {
+            texts.push(format!("{e:?}"));
+            texts.push(e.to_string());
+        }
+        let all = texts.join("\n");
+        for needle in ["S3cr3t", "Second-Secret", "user-unique", "note-unique"] {
+            assert!(!all.contains(needle), "найдено «{needle}» в диагностике");
+        }
+        // На диске нет ни пароля, ни логина, ни заметки в открытом виде.
+        for (path, bytes) in fs.files.borrow().iter() {
+            for needle in [&PW[..], b"Second-Secret", USER.as_bytes(), b"note-unique"] {
+                assert!(!bytes.windows(needle.len()).any(|w| w == needle), "открытые данные в {path:?}");
+            }
+        }
+        // Ключи набора — тоже.
+        let k = ring.saved.borrow().as_ref().unwrap().keys[0].1.expose().to_vec();
+        for (_, bytes) in fs.files.borrow().iter() {
+            assert!(!bytes.windows(32).any(|w| w == &k[..]), "корневой ключ на диске");
+        }
+    }
+
+    #[test]
+    fn empty_initialization_and_create_guard() {
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let _ = new_vault(&fs, &ring);
+        assert_eq!(V::create(fs.restart(), ring.clone(), dir(), rng()).unwrap_err(), VaultError::AlreadyExists);
+        // Сбой при создании: ключ сохранён, файла нет — открытие создаёт пустое и сообщает.
+        let fs = MemFs::new();
+        let ring = MemKeyring::default();
+        let mut crashing = fs.clone();
+        crashing.crash_at = Some((0, Crash::Before));
+        assert!(V::create(crashing, ring.clone(), dir(), rng()).is_err());
+        assert!(ring.saved.borrow().is_some());
+        let (v, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.initialized_empty);
+        assert!(v.is_empty());
+    }
+}
