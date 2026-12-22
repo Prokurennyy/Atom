@@ -1,0 +1,177 @@
+//! Хранилище паролей Atom — ядро (Этап II, шаг 1).
+//!
+//! Что здесь есть: формат `vault.atv`, XChaCha20-Poly1305 и HKDF-SHA256, отдельный ключ
+//! каждой записи (Д11), проверка nonce (Д16), запись поколениями с проверкой и
+//! восстановлением (Д13, Д18), протокол ротации ключа (Д3).
+//!
+//! Чего здесь нет и не должно быть: DPAPI и любого Windows API, хранения ключей на диске,
+//! мастер-пароля, интерфейса, импорта и экспорта, IPC. Ключи приходят снаружи через
+//! [`KeyringStore`]; настоящую реализацию (DPAPI, `vault.key`, `vault.key.prev`) делает шаг 2.
+//!
+//! Ни один тип этого модуля не выводит секреты в `Debug` и в сообщения об ошибках.
+
+pub mod crypto;
+pub mod format;
+pub mod store;
+
+pub use crypto::{OsRandom, RandomSource};
+pub use format::EntryId;
+pub use store::{EntryMeta, FsOps, OpenReport, RotateReport, SaveReport, StdFs, Vault};
+
+use std::fmt;
+use zeroize::Zeroizing;
+
+/// Ошибки хранилища. Не содержат ни паролей, ни логинов, ни ключей, ни путей с данными.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultError {
+    /// Системный генератор случайных чисел вернул ошибку. Запасного источника нет (Д16).
+    Rng,
+    /// Нарушена структура файла или индекса; строка — что именно, без данных.
+    Format(&'static str),
+    /// Тег AEAD не сошёлся: чужой ключ, подмена или повреждение.
+    Auth,
+    /// В наборе ключей нет ключа этой эпохи. Это не повреждение (Д9): файлы не трогаются.
+    KeyMissing(u32),
+    /// Превышен предел размера или количества.
+    Limit(&'static str),
+    /// Ошибка файловой операции на шаге `step` (после повторов, если они положены).
+    Io { step: &'static str, kind: std::io::ErrorKind, code: Option<i32> },
+    /// Ошибка хранилища набора ключей.
+    Keyring(&'static str),
+    /// Нет записи с таким идентификатором.
+    NotFound,
+    /// Ни `vault.atv`, ни `.1`–`.3` не открылись. Ничего не удалено.
+    NoReadableVault,
+    /// Хранилище уже существует (при создании).
+    AlreadyExists,
+}
+
+impl fmt::Display for VaultError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VaultError::Rng => write!(f, "системный генератор случайных чисел недоступен"),
+            VaultError::Format(what) => write!(f, "неверный формат: {what}"),
+            VaultError::Auth => write!(f, "проверка целостности не пройдена"),
+            VaultError::KeyMissing(e) => write!(f, "нет ключа эпохи {e}"),
+            VaultError::Limit(what) => write!(f, "превышен предел: {what}"),
+            VaultError::Io { step, kind, code } => write!(f, "ошибка файла на шаге «{step}»: {kind:?} ({code:?})"),
+            VaultError::Keyring(what) => write!(f, "набор ключей: {what}"),
+            VaultError::NotFound => write!(f, "запись не найдена"),
+            VaultError::NoReadableVault => write!(f, "ни одна версия хранилища не открылась"),
+            VaultError::AlreadyExists => write!(f, "хранилище уже существует"),
+        }
+    }
+}
+
+impl std::error::Error for VaultError {}
+
+/// Корневой ключ хранилища K одной эпохи (32 байта). Затирается при уничтожении.
+#[derive(Clone)]
+pub struct RootKey(Zeroizing<[u8; 32]>);
+
+impl RootKey {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        RootKey(Zeroizing::new(bytes))
+    }
+    /// Новый случайный ключ из системного генератора. Ошибка генератора — ошибка операции.
+    pub fn generate(rng: &mut dyn RandomSource) -> Result<Self, VaultError> {
+        let mut k = Zeroizing::new([0u8; 32]);
+        rng.fill(&mut k[..])?;
+        Ok(RootKey(k))
+    }
+    /// Байты ключа. Только для реализаций [`KeyringStore`] (шифрование ключа при хранении).
+    pub fn expose(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RootKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RootKey(..)")
+    }
+}
+
+/// Набор ключей хранилища: все эпохи, на которые могут ссылаться файлы, и признак
+/// незавершённой ротации.
+#[derive(Clone, Debug)]
+pub struct Keyring {
+    pub vault_id: [u8; 16],
+    /// (эпоха, ключ). Эпохи уникальны.
+    pub keys: Vec<(u32, RootKey)>,
+    /// Эпоха, на которую идёт ротация, или 0.
+    pub rotating: u32,
+}
+
+impl Keyring {
+    pub fn key(&self, epoch: u32) -> Option<&RootKey> {
+        self.keys.iter().find(|(e, _)| *e == epoch).map(|(_, k)| k)
+    }
+    pub fn max_epoch(&self) -> u32 {
+        self.keys.iter().map(|(e, _)| *e).max().unwrap_or(0)
+    }
+}
+
+/// Контракт между ядром и хранилищем набора ключей.
+///
+/// Ядро полагается на три свойства, и их обязана обеспечить реализация:
+///
+/// 1. **Долговечность до возврата.** `store` возвращает `Ok`, только когда новый набор
+///    записан так, что переживёт аварийное завершение процесса и (насколько это вообще
+///    возможно на данной файловой системе) отключение питания.
+/// 2. **Всё или ничего.** После любого сбоя `load` возвращает либо прежний, либо новый
+///    набор целиком — никогда смесь. Если это невозможно гарантировать одним файлом,
+///    реализация хранит предыдущую версию и выбирает ту, что читается целиком (Д18, п. 1).
+/// 3. **Ничего не теряется молча.** Ошибка чтения — ошибка `load`, а не пустой набор.
+///    `Ok(None)` значит только «набора ещё нет».
+///
+/// На этих свойствах держится ротация (Д3): новый ключ сохраняется через `store` до того,
+/// как им зашифрован хоть один файл, а старый убирается только после того, как ни один
+/// файл на него не ссылается.
+///
+/// Производственная реализация (DPAPI, `vault.key`, `vault.key.prev`) — шаг 2. В этом шаге
+/// есть только тестовая реализация в памяти; она не даёт никакой надёжности хранения.
+pub trait KeyringStore {
+    fn load(&mut self) -> Result<Option<Keyring>, VaultError>;
+    fn store(&mut self, ring: &Keyring) -> Result<(), VaultError>;
+}
+
+/// Тестовые реализации. Только для тестов: никакой защиты и долговечности.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Набор ключей в памяти. Состояние общее (Rc), чтобы «перезапуск» видел то же самое.
+    /// `fail_store_at = Some(n)` — n-й вызов `store` (с нуля) завершается ошибкой без записи;
+    /// `crash_after_store_at = Some(n)` — n-й вызов записывает и сообщает «сбой» (процесс упал
+    /// сразу после долговечной записи).
+    #[derive(Clone, Default)]
+    pub struct MemKeyring {
+        pub saved: Rc<RefCell<Option<Keyring>>>,
+        pub stores: Rc<RefCell<usize>>,
+        pub fail_store_at: Option<usize>,
+        pub crash_after_store_at: Option<usize>,
+    }
+
+    impl KeyringStore for MemKeyring {
+        fn load(&mut self) -> Result<Option<Keyring>, VaultError> {
+            Ok(self.saved.borrow().clone())
+        }
+        fn store(&mut self, ring: &Keyring) -> Result<(), VaultError> {
+            let n = {
+                let mut s = self.stores.borrow_mut();
+                *s += 1;
+                *s - 1
+            };
+            if self.fail_store_at == Some(n) {
+                return Err(VaultError::Keyring("тестовый отказ записи"));
+            }
+            *self.saved.borrow_mut() = Some(ring.clone());
+            if self.crash_after_store_at == Some(n) {
+                return Err(VaultError::Keyring("тестовый сбой после записи"));
+            }
+            Ok(())
+        }
+    }
+}

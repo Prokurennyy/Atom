@@ -18,3 +18,4 @@ pub mod sleep;
 pub mod store;
 pub mod suggest;
 pub mod update;
+pub mod vault;
