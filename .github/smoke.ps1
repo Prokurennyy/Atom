@@ -176,7 +176,11 @@ try {
       Copy-Item -ErrorAction SilentlyContinue $log $Out
       $miss = @()
       foreach ($f in 'file.bin', 'file2.bin', 'file3.bin', 'file4.bin', 'file5.txt', 'guarded.bin', 'atom-bench-windows-x64.exe', '5MB.zip') {
-        if (Test-Path (Join-Path $dl $f)) { "[download] скачан: $f" } else { $miss += $f }
+        if (Test-Path (Join-Path $dl $f)) { "[download] скачан: $f" }
+        elseif ($f -like '*.exe' -and (Select-String -Quiet -Path $log -Pattern "^download-held url=.*$([regex]::Escape($f))|^download-held url=https://release-assets")) {
+          # Неподписанную программу SmartScreen держит до решения человека: это его защита, не сбой.
+          Write-Host "::notice title=download::$f задержан SmartScreen, Atom открыл окно с решением"
+        } else { $miss += $f }
       }
       $g = Get-Item -ErrorAction SilentlyContinue (Join-Path $dl 'guarded.bin')
       if ($g -and $g.Length -ne 2000000) { $miss += "guarded.bin целиком (размер $($g.Length))" }
