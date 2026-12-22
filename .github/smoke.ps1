@@ -504,10 +504,13 @@ public static class PwIn {
       $save = Find-SaveButton 12
       if ($save) {
         Write-Host "[pw0b] фаза 1: окно сохранения найдено, кнопка в ($($save[0]), $($save[1])), точек $($save[2])"
+        [PwIn]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; Start-Sleep -Milliseconds 300
         Click-Screen $save[0] $save[1]; Start-Sleep 2
         Shot 'phase1-after-save'
+        Write-Host "[pw0b] фаза 1: окно сохранения после клика осталось: $([bool](Find-SaveButton 2))"
       } else { Write-Host "[pw0b] фаза 1: окно сохранения не найдено" }
-      Start-Sleep 3; Close $p
+      Start-Sleep 6; Close $p
+      Get-ChildItem -Recurse -ErrorAction SilentlyContinue -Path $prof -Filter 'Login Data*' | ForEach-Object { Write-Host "[pw0b] фаза 1: файл $($_.FullName.Substring($prof.Length)) $($_.Length) байт" }
       $db1 = @(Db); $db1 | ForEach-Object { Write-Host "[pw0b] фаза 1 $_" }
       $res['1. Сохранить старый пароль'] = $sent -and ($db1 -match 'entries 1') -and ($db1 -match '127.0.0.1:8123.*login-match=True')
 

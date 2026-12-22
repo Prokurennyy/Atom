@@ -47,7 +47,7 @@ jobs:
             & $cdb.FullName -z $_.FullName -y $sym -c ".ecxr; .lines -e; kpn 6; ub @rip L12; r; q" 2>&1 | Select-String -NotMatch '^\*\*\*|Symbol search|Deferred' | Select-Object -Last 70
           }
       - name: Снимки в ветку media
-        if: hashFiles('shots/*.png') != ''
+        if: always() && hashFiles('shots/*.png') != ''
         shell: pwsh
         run: |
           git config user.name "Prokurennyy"
