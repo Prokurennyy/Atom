@@ -505,7 +505,13 @@ public static class PwIn {
       if ($save) {
         Write-Host "[pw0b] фаза 1: окно сохранения найдено, кнопка в ($($save[0]), $($save[1])), точек $($save[2])"
         [PwIn]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; Start-Sleep -Milliseconds 300
-        Click-Screen $save[0] $save[1]; Start-Sleep 2
+        # Первый клик лишь активирует окно движка (кнопка получает фокус) — до трёх попыток,
+        # последняя — пробелом по кнопке в фокусе.
+        for ($try = 1; $try -le 3; $try++) {
+          if ($try -lt 3) { Click-Screen $save[0] $save[1] } else { (New-Object -ComObject WScript.Shell).SendKeys(' ') }
+          Start-Sleep 1.5
+          if (-not (Find-SaveButton 1)) { Write-Host "[pw0b] фаза 1: «Save» сработала с попытки $try"; break }
+        }
         Shot 'phase1-after-save'
         Write-Host "[pw0b] фаза 1: окно сохранения после клика осталось: $([bool](Find-SaveButton 2))"
       } else { Write-Host "[pw0b] фаза 1: окно сохранения не найдено" }
