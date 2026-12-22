@@ -630,6 +630,11 @@ impl App {
         if self.mem_counter_on() && !self.hidden {
             next = Some(next.map_or(self.next_mem_poll, |n| n.min(self.next_mem_poll)));
         }
+        // Пока идут загрузки — проверка раз в секунду (задержка SmartScreen); без загрузок — ничего.
+        if self.download_held.values().any(|t| t.is_some()) || !self.download_ops.is_empty() {
+            let soon = Instant::now() + Duration::from_secs(1);
+            next = Some(next.map_or(soon, |n| n.min(soon)));
+        }
         match next {
             Some(when) => ControlFlow::WaitUntil(when),
             None => ControlFlow::Wait,
@@ -1230,6 +1235,13 @@ impl App {
     /// и ждёт решения человека. Показываем окно загрузок движка с его предупреждением.
     fn check_held_downloads(&mut self) {
         let now = Instant::now();
+        // Опрос раз в секунду, только пока есть загрузки: события движка могут не прийти.
+        for (id, op) in &self.download_ops {
+            let (got, total, running) = op.progress();
+            if running && total > 0 && got >= total {
+                self.download_held.entry(*id).or_insert(Some(now));
+            }
+        }
         let due: Vec<u64> =
             self.download_held.iter().filter(|(_, t)| t.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3))).map(|(id, _)| *id).collect();
         for id in due {

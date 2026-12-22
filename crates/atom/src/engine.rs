@@ -358,6 +358,18 @@ mod imp {
                 let _ = self.0.Cancel();
             }
         }
+
+        /// Сколько получено, сколько всего (0 — неизвестно) и идёт ли ещё загрузка.
+        pub fn progress(&self) -> (u64, u64, bool) {
+            unsafe {
+                let (mut got, mut total) = (0i64, 0i64);
+                let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                let _ = self.0.BytesReceived(&mut got);
+                let _ = self.0.TotalBytesToReceive(&mut total);
+                let _ = self.0.State(&mut state);
+                (got.max(0) as u64, total.max(0) as u64, state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS)
+            }
+        }
     }
 
     pub fn on_download_starting(view: &WebView, f: impl Fn(DownloadAsk) + 'static) {
@@ -417,14 +429,16 @@ mod imp {
                 let _ = op.add_BytesReceivedChanged(
                     &BytesReceivedChangedEventHandler::create(Box::new(move |op, _| {
                         let Some(op) = op else { return Ok(()) };
-                        let now = std::time::Instant::now();
-                        if last.get().is_some_and(|t| now.duration_since(t) < Duration::from_millis(250)) {
-                            return Ok(());
-                        }
-                        last.set(Some(now));
                         let (mut got, mut total) = (0i64, 0i64);
                         op.BytesReceived(&mut got)?;
                         let _ = op.TotalBytesToReceive(&mut total);
+                        // Последнее событие (всё получено) не пропускаем: по нему видно задержку SmartScreen.
+                        let now = std::time::Instant::now();
+                        let all = total > 0 && got >= total;
+                        if !all && last.get().is_some_and(|t| now.duration_since(t) < Duration::from_millis(250)) {
+                            return Ok(());
+                        }
+                        last.set(Some(now));
                         on_bytes(DownloadEvent::Progress(got.max(0) as u64, (total > 0).then_some(total as u64)));
                         Ok(())
                     })),
@@ -673,6 +687,9 @@ mod imp {
     pub struct DownloadHandle;
     impl DownloadHandle {
         pub fn cancel(&self) {}
+        pub fn progress(&self) -> (u64, u64, bool) {
+            (0, 0, false)
+        }
     }
     pub fn on_download_starting(_: &WebView, _: impl Fn(DownloadAsk) + 'static) {}
     pub struct PermissionAsk {
