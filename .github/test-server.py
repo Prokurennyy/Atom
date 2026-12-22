@@ -47,4 +47,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         super().do_GET()
 
+    def do_POST(self):
+        # Форма входа шага 0b: тело (тестовые логин и пароль) читается и не пишется в журнал.
+        n = int(self.headers.get('Content-Length') or 0)
+        self.rfile.read(min(n, 65536))
+        self.send_response(303)
+        self.send_header('Location', '/welcome.html')
+        self.end_headers()
+
 http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), functools.partial(Handler, directory=ROOT)).serve_forever()

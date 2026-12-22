@@ -386,6 +386,144 @@ public static class Fg { [DllImport("user32.dll")] public static extern bool Set
       if ($fail) { throw "[perms] $($fail -join '; ')" }
       Write-Host "::notice title=perms::окно, ответ, запоминание и список в настройках работают"
     }
+    'webview2-autofill' {
+      # Шаг 0b: подставляет ли движок СТАРЫЕ пароли при IsPasswordAutosaveEnabled = false.
+      # Только отдельный тестовый профиль и выдуманные данные; обычный профиль Atom не трогается.
+      Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class PwIn {
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  public static void Click(IntPtr h, double lx, double ly) {
+    double k = GetDpiForWindow(h) / 96.0; if (k <= 0) k = 1;
+    POINT p = new POINT { X = (int)(lx * k), Y = (int)(ly * k) };
+    ClientToScreen(h, ref p); SetForegroundWindow(h); System.Threading.Thread.Sleep(200);
+    SetCursorPos(p.X, p.Y); mouse_event(2, 0, 0, 0, UIntPtr.Zero); mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+  }
+}
+'@
+      $bar = 96   # BAR_HEIGHT: страница начинается под панелью Atom
+      $web2 = Start-Process python -ArgumentList '.github/test-server.py', '8124' -PassThru -WindowStyle Hidden
+      $A = 'http://127.0.0.1:8123/login.html'; $B = 'http://127.0.0.1:8124/login.html'
+      $user = 'test-user'; $pass = 'TestPassA2026x'
+      $prof = New-Profile 'pw0b'
+      $shots = Join-Path (Get-Location) 'shots'; New-Item -ItemType Directory -Force $shots | Out-Null
+      Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+      $res = [ordered]@{}
+      function Shot($name) {
+        $bnd = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $bmp = New-Object Drawing.Bitmap $bnd.Width, $bnd.Height
+        [Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+        $bmp.Save((Join-Path $shots "pw0b-$name.png"), [Drawing.Imaging.ImageFormat]::Png)
+      }
+      function Wait-Log($pattern, $secs) {
+        $log = Join-Path $prof 'test.log'
+        for ($i = 0; $i -lt $secs * 4; $i++) {
+          if ((Test-Path $log) -and (Select-String -Quiet -Path $log -Pattern $pattern)) { return $true }
+          Start-Sleep -Milliseconds 250
+        }
+        return $false
+      }
+      function Titles() { @(Get-Content -ErrorAction SilentlyContinue (Join-Path $prof 'test.log') | Where-Object { $_ -match '^(title|autosave)' }) }
+      function Last-Title($tag) { (Titles | Where-Object { $_ -match " $tag " } | Select-Object -Last 1) }
+      function Open($test, $url) {
+        Remove-Item -ErrorAction SilentlyContinue (Join-Path $prof 'test.log')
+        $p = Start-Atom $prof $test @($url)
+        for ($i = 0; $i -lt 40 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 250; $p.Refresh() }
+        if (-not (Wait-Log 'title tab=\d+ login-ready' 20)) { Write-Host "[pw0b] страница входа не загрузилась" }
+        return $p
+      }
+      function Close($p) { $p.CloseMainWindow() | Out-Null; Start-Sleep 3; if (-not $p.HasExited) { $p.Kill() }; Start-Sleep 1 }
+      function Login($p, $u, $pw) {
+        [PwIn]::Click($p.MainWindowHandle, 190, $bar + 56)   # поле логина
+        Start-Sleep -Milliseconds 500
+        $sh = New-Object -ComObject WScript.Shell
+        $sh.SendKeys("^a"); foreach ($c in $u.ToCharArray()) { $sh.SendKeys([string]$c); Start-Sleep -Milliseconds 40 }
+        $sh.SendKeys("{TAB}"); foreach ($c in $pw.ToCharArray()) { $sh.SendKeys([string]$c); Start-Sleep -Milliseconds 40 }
+        $sh.SendKeys("{ENTER}")
+        return (Wait-Log 'title tab=\d+ welcome' 15)
+      }
+      function Check-Fill($p, $phase) {
+        # 1) признаки автозаполнения через 4 с без действий человека; 2) после клика по пустому месту.
+        Wait-Log 'title tab=\d+ check ' 10 | Out-Null
+        $c = Last-Title 'check'
+        [PwIn]::Click($p.MainWindowHandle, 700, $bar + 400)
+        Wait-Log 'title tab=\d+ after-click ' 5 | Out-Null
+        $a = Last-Title 'after-click'
+        Shot "$phase-fill"
+        if ($a -notmatch "plen=$($pass.Length)\b") {
+          # Запасной путь: движок не заполнил сам — клик в поле логина, первая подсказка.
+          [PwIn]::Click($p.MainWindowHandle, 190, $bar + 56); Start-Sleep 1
+          Shot "$phase-suggest"
+          $sh = New-Object -ComObject WScript.Shell; $sh.SendKeys("{DOWN}"); Start-Sleep -Milliseconds 400; $sh.SendKeys("{ENTER}"); Start-Sleep 1
+          [PwIn]::Click($p.MainWindowHandle, 700, $bar + 400); Start-Sleep 1.5
+          $a = (Titles | Where-Object { $_ -match ' (after-click|after-key) ' } | Select-Object -Last 1)
+          Write-Host "[pw0b] ${phase}: запасной путь через подсказку"
+        }
+        Write-Host "[pw0b] ${phase}: без действий: $c"
+        Write-Host "[pw0b] ${phase}: после клика: $a"
+        $ok = ($a -match "ulen=$($user.Length)\b") -and ($a -match "plen=$($pass.Length)\b")
+        return $ok
+      }
+      $ld = { (Get-ChildItem -Recurse -ErrorAction SilentlyContinue -Path $prof -Filter 'Login Data' | Select-Object -First 1).FullName }
+      function Db() { $f = & $ld; if ($f) { python .github/pwdb.py $f $user } else { 'pwdb: базы нет' } }
+
+      # Фаза 1: автосохранение включено (как сейчас), сохраняем пароль сайта A.
+      $p = Open 'pwtest' $A
+      $sent = Login $p $user $pass
+      Shot 'phase1-after-submit'
+      $uia = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github/uia-button.ps1 -Mode click -Seconds 12
+      $uia | ForEach-Object { Write-Host "[pw0b] фаза 1 $_" }
+      Start-Sleep 3; Close $p
+      $db1 = @(Db); $db1 | ForEach-Object { Write-Host "[pw0b] фаза 1 $_" }
+      $res['1. Сохранить старый пароль'] = $sent -and ($db1 -match 'записей 1') -and ($db1 -match '127.0.0.1:8123.*совпал=True')
+
+      # Фаза 2: контроль — движок подставляет пароль при включённом автосохранении.
+      $p = Open 'pwtest' $A
+      $res['2. Контроль: подставляется при включённом'] = Check-Fill $p 'phase2'
+      Close $p
+
+      # Фаза 3: главная — автосохранение выключено тестовым флагом, старый пароль подставляется?
+      $p = Open 'pwtest,autosave-off' $A
+      $applied = [bool](Titles | Where-Object { $_ -eq 'autosave-off applied' })
+      Write-Host "[pw0b] фаза 3: флаг применён: $applied"
+      $res['3. Подставляется при выключенном автосохранении'] = $applied -and (Check-Fill $p 'phase3')
+      Close $p
+
+      # Фаза 4: при выключенном автосохранении новый пароль (сайт B) не сохраняется.
+      $p = Open 'pwtest,autosave-off' $B
+      $sent = Login $p 'other-user' 'OtherPassB2026y'
+      $uia = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github/uia-button.ps1 -Mode find -Seconds 8
+      $found4 = ($LASTEXITCODE -eq 0)
+      $uia | ForEach-Object { Write-Host "[pw0b] фаза 4 $_" }
+      Shot 'phase4-after-submit'
+      Close $p
+      $db4 = @(Db); $db4 | ForEach-Object { Write-Host "[pw0b] фаза 4 $_" }
+      $res['4. Новый пароль не сохраняется'] = $sent -and (-not $found4) -and ($db4 -match 'записей 1') -and -not ($db4 -match '127.0.0.1:8124')
+
+      # Фаза 5: откат — без флага A подставляется, на B снова предлагают сохранить (не нажимаем).
+      $p = Open 'pwtest' $A
+      $fill5 = Check-Fill $p 'phase5'
+      Close $p
+      $p = Open 'pwtest' $B
+      $sent = Login $p 'other-user' 'OtherPassB2026y'
+      $uia = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github/uia-button.ps1 -Mode find -Seconds 12
+      $prompt5 = ($LASTEXITCODE -eq 0)
+      $uia | ForEach-Object { Write-Host "[pw0b] фаза 5 $_" }
+      Shot 'phase5-prompt'
+      Close $p
+      $res['5. Откат: подставляется, окно сохранения вернулось'] = $fill5 -and $sent -and $prompt5
+
+      Stop-Process -Id $web2.Id -ErrorAction SilentlyContinue
+      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $prof
+      Write-Host "[pw0b] тестовый профиль удалён: $(-not (Test-Path $prof))"
+      foreach ($k in $res.Keys) { Write-Host "::notice title=pw0b::$k — $(if ($res[$k]) { 'ДА' } else { 'НЕТ' })" }
+      if (-not $res['3. Подставляется при выключенном автосохранении']) { throw '[pw0b] главная проверка (фаза 3) не подтверждена' }
+    }
     default { throw "Неизвестный режим $Mode" }
   }
 } catch {
