@@ -192,7 +192,9 @@ impl Settings {
     /// Аргументы запуска движка WebView2. Меняются только перезапуском Atom.
     /// Первая строка — то, что wry передаёт по умолчанию: её нужно сохранить.
     pub fn browser_args(&self) -> String {
-        let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+        // msSmartScreenProtection здесь нет намеренно: SmartScreen движка проверяет
+        // загрузки и сайты по базе Microsoft. Выключать его Atom не должен (аудит S1).
+        let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI");
         if self.no_autoplay {
             args.push_str(" --autoplay-policy=user-gesture-required");
         }
@@ -203,7 +205,9 @@ impl Settings {
             args.push_str(" --enable-features=WebContentsForceDark");
         }
         if self.shared_processes {
-            args.push_str(" --renderer-process-limit=4 --disable-site-isolation-trials");
+            // Только мягкий предел числа процессов. Изоляция сайтов остаётся: Chromium
+            // ради неё превысит предел, а не сложит разные сайты в один процесс (аудит S3).
+            args.push_str(" --renderer-process-limit=4");
         }
         args
     }
@@ -318,5 +322,29 @@ mod tests {
         assert!(s.keeps_awake("https://ptb.discord.com/app"));
         assert!(!s.keeps_awake("https://notdiscord.com/"));
         assert!(!s.keeps_awake("https://www.youtube.com/"));
+    }
+
+    /// Регрессия аудита S1 и S3: защита движка не выключается ни при каких настройках.
+    #[test]
+    fn engine_protection_never_disabled() {
+        let mut s = Settings::default();
+        let variants: [&dyn Fn(&mut Settings); 4] = [
+            &|_| {},
+            &|s| s.shared_processes = true,
+            &|s| s.dark_sites = "all".into(),
+            &|s| {
+                s.no_autoplay = false;
+                s.reduce_motion = true;
+            },
+        ];
+        for v in variants {
+            v(&mut s);
+            let a = s.browser_args();
+            assert!(!a.contains("msSmartScreenProtection"), "SmartScreen выключен: {a}");
+            assert!(!a.contains("site-isolation"), "изоляция сайтов ослаблена: {a}");
+            assert!(!a.contains("--no-sandbox") && !a.contains("ignore-certificate"), "{a}");
+        }
+        s.shared_processes = true;
+        assert!(s.browser_args().contains("--renderer-process-limit=4"));
     }
 }
