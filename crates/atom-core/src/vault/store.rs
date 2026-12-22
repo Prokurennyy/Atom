@@ -149,6 +149,24 @@ pub struct OpenReport {
     pub rotation_pending: Option<VaultError>,
     /// Что не удалось, но не помешало открытию (например, история не сдвинута).
     pub notes: Vec<&'static str>,
+    /// Найден проверенный `vault.atv.tmp` новее `vault.atv`, но история для его доведения не
+    /// подготовлена. `.tmp`, `vault.atv` и `.1`–`.3` не тронуты; в памяти — данные `.tmp`.
+    /// Доведение повторяется при следующем открытии и перед любой записью; до успеха
+    /// `save()` и `rotate()` возвращают `PromotionPending`.
+    pub promotion_pending: bool,
+}
+
+/// Итог подготовки истории.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shift {
+    /// `.2 → .3`, `.1 → .2`, копия `vault.atv` в `.1` — всё сделано.
+    Done,
+    /// `vault.atv` нет: сдвигать нечего.
+    NoMain,
+    /// Ничего не сдвинуто и не перезаписано (ошибка проверки, переноса или копии).
+    NotShifted,
+    /// Сдвиг начат, но не закончен (ошибка переименования после копии).
+    Partial,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -206,6 +224,8 @@ pub struct Vault<F: FsOps, R: KeyringStore> {
     index: Index,
     /// nonce индекса в `vault.atv` и `.1`–`.3` (Д16, п. 2).
     known_index_nonces: Vec<[u8; NONCE_LEN]>,
+    /// Поколение проверенного `vault.atv.tmp`, доведение которого отложено (см. `OpenReport`).
+    pending_promotion: Option<u64>,
     /// Паузы между повторами (Д18): 100, 300, 1000 мс. В тестах — нули.
     pub retry_delays: [Duration; 3],
     /// Только в тестах: испортить данные перед записью, чтобы проверить, что проверка
@@ -344,6 +364,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             keys,
             index: Index::default(),
             known_index_nonces: Vec::new(),
+            pending_promotion: None,
             retry_delays: DEFAULT_DELAYS,
             #[cfg(test)]
             sabotage: None,
@@ -453,10 +474,14 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
     /// (заголовок, тег, индекс). Повреждённая или неоднозначная переносится в `*.corrupt-N`
     /// (с проверкой переноса). Если перенос не удался или файл не прочитался, история НЕ
     /// сдвигается вовсе: ни одно поколение не переименовывается и не перезаписывается.
-    fn shift_backups(&mut self, notes: &mut Vec<&'static str>, quarantined: &mut Vec<String>) -> bool {
+    ///
+    /// Порядок (ревью 069e439): сначала копия `vault.atv → .1.tmp`, и только после неё
+    /// переименования. Так при любой ошибке до переименований не сдвинуто ничего, а повтор
+    /// после частичного сдвига не теряет ещё одно поколение.
+    fn shift_backups(&mut self, notes: &mut Vec<&'static str>, quarantined: &mut Vec<String>) -> Shift {
         let main = self.path(MAIN);
         if !self.fs.exists(&main) {
-            return false;
+            return Shift::NoMain;
         }
         let delays = self.retry_delays;
         for g in GENS {
@@ -464,13 +489,14 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             if !self.fs.exists(&p) {
                 continue;
             }
+            // Глубокая проверка: каждый текущий пароль и каждый элемент истории открываются.
             let damaged = match retry(&mut self.fs, &delays, "проверка прошлой версии", |fs| fs.read(&p, MAX_FILE)) {
-                Ok(bytes) => check_file(&self.ring, &bytes, false).is_err(),
+                Ok(bytes) => check_file(&self.ring, &bytes, true).is_err(),
                 Err(VaultError::Io { kind: io::ErrorKind::NotFound, .. }) => continue,
                 Err(VaultError::Io { kind: io::ErrorKind::InvalidData, .. }) => true,
                 Err(_) => {
                     notes.push("прошлая версия не прочиталась: история не сдвинута, файлы не тронуты");
-                    return false;
+                    return Shift::NotShifted;
                 }
             };
             if damaged {
@@ -478,28 +504,56 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                     Ok(t) => quarantined.push(t),
                     Err(_) => {
                         notes.push("повреждённую прошлую версию не удалось отложить: история не сдвинута, файлы не тронуты");
-                        return false;
+                        return Shift::NotShifted;
                     }
                 }
             }
         }
         let [g1, g2, g3] = GENS.map(|g| self.path(g));
+        let g1tmp = self.path("vault.atv.1.tmp");
+        if retry(&mut self.fs, &delays, "копия в .1.tmp", |fs| fs.copy_synced(&main, &g1tmp)).is_err() {
+            let _ = self.fs.remove(&g1tmp);
+            notes.push("копия текущей версии не создана: история не сдвинута");
+            return Shift::NotShifted;
+        }
         if self.fs.exists(&g2) && retry(&mut self.fs, &delays, "сдвиг .2 → .3", |fs| fs.rename_replace(&g2, &g3)).is_err() {
-            notes.push("сдвиг .2 → .3 не удался, история не сдвинута");
-            return false;
+            let _ = self.fs.remove(&g1tmp);
+            notes.push("сдвиг .2 → .3 не удался: история не сдвинута");
+            return Shift::NotShifted;
         }
         if self.fs.exists(&g1) && retry(&mut self.fs, &delays, "сдвиг .1 → .2", |fs| fs.rename_replace(&g1, &g2)).is_err() {
-            notes.push("сдвиг .1 → .2 не удался, история не сдвинута");
-            return false;
-        }
-        let g1tmp = self.path("vault.atv.1.tmp");
-        let ok = retry(&mut self.fs, &delays, "копия в .1", |fs| fs.copy_synced(&main, &g1tmp)).is_ok()
-            && retry(&mut self.fs, &delays, "переименование .1.tmp → .1", |fs| fs.rename_replace(&g1tmp, &g1)).is_ok();
-        if !ok {
             let _ = self.fs.remove(&g1tmp);
-            notes.push("копия текущей версии в .1 не создана");
+            notes.push("сдвиг .1 → .2 не удался: история сдвинута частично");
+            return Shift::Partial;
         }
-        ok
+        if retry(&mut self.fs, &delays, "переименование .1.tmp → .1", |fs| fs.rename_replace(&g1tmp, &g1)).is_err() {
+            let _ = self.fs.remove(&g1tmp);
+            notes.push("копия текущей версии в .1 не создана: история сдвинута частично");
+            return Shift::Partial;
+        }
+        Shift::Done
+    }
+
+    /// Довести отложенный проверенный `vault.atv.tmp`: только если история подготовлена
+    /// полностью. Иначе — `PromotionPending`, ничего не перезаписано.
+    fn try_promote(&mut self) -> Result<(), VaultError> {
+        let Some(generation) = self.pending_promotion else { return Ok(()) };
+        match self.read_file(MAIN_TMP) {
+            ReadOutcome::Ok(h, _) if h.generation == generation => {}
+            ReadOutcome::Io(e) => return Err(e),
+            // .tmp пропал или изменился извне — молча не продолжаем.
+            _ => return Err(VaultError::PromotionPending),
+        }
+        let (mut notes, mut moved) = (Vec::new(), Vec::new());
+        if !matches!(self.shift_backups(&mut notes, &mut moved), Shift::Done | Shift::NoMain) {
+            return Err(VaultError::PromotionPending);
+        }
+        let (tmp, main) = (self.path(MAIN_TMP), self.path(MAIN));
+        let delays = self.retry_delays;
+        retry(&mut self.fs, &delays, "доведение vault.atv.tmp", |fs| fs.rename_replace(&tmp, &main))?;
+        self.pending_promotion = None;
+        let _ = self.write_gen_hint(generation);
+        Ok(())
     }
 
     fn write_gen_hint(&mut self, generation: u64) -> Result<(), VaultError> {
@@ -538,7 +592,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             let _ = self.fs.remove(&tmp);
             return Err(VaultError::Verify(p));
         }
-        report.backup_copied = self.shift_backups(&mut report.notes, &mut report.quarantined);
+        report.backup_copied = self.shift_backups(&mut report.notes, &mut report.quarantined) == Shift::Done;
         // При ошибке здесь проверенный vault.atv.tmp остаётся: при запуске он будет доведён (Д18).
         retry(&mut self.fs, &delays, "замена vault.atv", |fs| fs.rename_replace(&tmp, &main))?;
         match self.write_gen_hint(generation) {
@@ -550,6 +604,8 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
 
     /// Сохранить текущее состояние как новое поколение.
     pub fn save(&mut self) -> Result<SaveReport, VaultError> {
+        // Запись поверх отложенного .tmp потеряла бы его — сначала довести (ревью 069e439).
+        self.try_promote()?;
         let generation = self.generation.checked_add(1).ok_or(VaultError::Limit("поколение"))?;
         #[cfg(test)]
         let sab = self.sabotaged(MAIN, self.index.clone());
@@ -580,6 +636,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             keys: placeholder,
             index: Index::default(),
             known_index_nonces: Vec::new(),
+            pending_promotion: None,
             retry_delays: DEFAULT_DELAYS,
             #[cfg(test)]
             sabotage: None,
@@ -606,6 +663,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             keys: placeholder,
             index: Index::default(),
             known_index_nonces: Vec::new(),
+            pending_promotion: None,
             retry_delays: [Duration::ZERO; 3],
             sabotage: None,
         };
@@ -641,10 +699,17 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                         self.rename_corrupt(MAIN, &mut report)?;
                     }
                     let mut moved = Vec::new();
-                    self.shift_backups(&mut report.notes, &mut moved);
+                    let shift = self.shift_backups(&mut report.notes, &mut moved);
                     report.renamed_corrupt.extend(moved);
-                    retry(&mut self.fs, &delays, "доведение vault.atv.tmp", |fs| fs.rename_replace(&tmp_p, &main_p))?;
-                    report.promoted_tmp = true;
+                    if matches!(shift, Shift::Done | Shift::NoMain) {
+                        retry(&mut self.fs, &delays, "доведение vault.atv.tmp", |fs| fs.rename_replace(&tmp_p, &main_p))?;
+                        report.promoted_tmp = true;
+                    } else {
+                        // История не подготовлена: .tmp не доводится и не удаляется, vault.atv
+                        // не перезаписывается. В памяти — данные .tmp (новейшие проверенные).
+                        report.promotion_pending = true;
+                        self.pending_promotion = Some(th.generation);
+                    }
                     main = ReadOutcome::Ok(th, tidx);
                 } else {
                     let _ = self.fs.remove(&tmp_p);
@@ -725,13 +790,14 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         if report.recovered_from.is_none() && hint > self.generation {
             report.rollback_warning = true;
         }
-        if hint < self.generation {
+        // Пока .tmp не доведён, на диске текущий — старый vault.atv: подсказку не поднимать.
+        if hint < self.generation && self.pending_promotion.is_none() {
             let _ = self.write_gen_hint(self.generation);
         }
 
         // 4. Известные nonce индекса (Д16, п. 2).
         self.known_index_nonces.clear();
-        for name in [MAIN, GENS[0], GENS[1], GENS[2]] {
+        for name in [MAIN, MAIN_TMP, GENS[0], GENS[1], GENS[2]] {
             if let Some(n) = self.header_nonce(name) {
                 self.known_index_nonces.push(n);
             }
@@ -923,6 +989,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
     /// Сменить ключ хранилища. Шаг 1 протокола — сохранить новый ключ в наборе ключей до
     /// того, как им зашифрован хоть один файл.
     pub fn rotate(&mut self) -> Result<RotateReport, VaultError> {
+        self.try_promote()?;
         if self.ring.rotating != 0 {
             return self.finish_rotation();
         }
@@ -954,6 +1021,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
 
     /// Шаги 2–5 протокола. Безопасно вызывать повторно: каждый шаг проверяет, сделан ли он.
     fn finish_rotation(&mut self) -> Result<RotateReport, VaultError> {
+        self.try_promote()?;
         let target = self.ring.rotating;
         let mut report = RotateReport { from_epoch: self.epoch, to_epoch: target, ..Default::default() };
         let new_root = self.ring.key(target).ok_or(VaultError::KeyMissing(target))?.clone();
@@ -2229,16 +2297,6 @@ mod tests {
             assert_eq!(bytes_of(&fs, &q), b, "{g}");
             assert_eq!(content(&v), expect, "{g}");
         }
-        // Ошибка чтения .2 перед доведением — история не сдвинута, .1–.3 те же, .tmp доведён.
-        let (fs, ring, expect) = with_pending_tmp();
-        let before = gens_snapshot(&fs);
-        let disk =
-            MemFs { files: fs.files.clone(), rules: vec![Rule { op: "read", name: "vault.atv.2", code: 1117, times: 1, after: 0 }], ..Default::default() };
-        let rs = MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), ..Default::default() };
-        let (v, rep) = V::open_fast(disk, rs, dir(), rng()).unwrap();
-        assert!(rep.promoted_tmp && !rep.notes.is_empty());
-        assert_eq!(gens_snapshot(&fs), before);
-        assert_eq!(content(&v), expect);
         // vault.atv повреждён и не переносится — .tmp не доводится поверх него: ошибка, диск не тронут.
         let (fs, ring, _) = with_pending_tmp();
         fs.files.borrow_mut().get_mut(&dir().join(MAIN)).unwrap()[70] ^= 1;
@@ -2317,5 +2375,134 @@ mod tests {
         let swapped = seal(&format::index_to_json(&idx));
         assert!(check_file(&r, &swapped, false).is_ok());
         assert_eq!(check_file(&r, &swapped, true).unwrap_err(), FileProblem::Secrets);
+    }
+
+    // ---------- Ревью 069e439 ----------
+
+    /// Переписать поколение так, что заголовок, тег индекса и JSON верны, а у одной записи
+    /// испорчен шифротекст пароля: `slot` 0 — текущий, 1.. — элемент истории.
+    fn damage_secret_keep_file_valid(fs: &MemFs, ring: &MemKeyring, name: &str, slot: usize) -> Vec<u8> {
+        let r = ring.saved.borrow().clone().unwrap();
+        let bytes = bytes_of(fs, name);
+        let (h, mut idx) = check_file(&r, &bytes, true).unwrap();
+        let e = idx.entries.iter_mut().find(|e| e.history.len() >= slot).expect("запись с историей");
+        let s = if slot == 0 { &mut e.secret } else { &mut e.history[slot - 1] };
+        s.ct[0] ^= 1;
+        let keys = VaultKeys::derive(r.key(h.epoch).unwrap(), &r.vault_id);
+        let out = format::encode_file(&h, &keys, &format::index_to_json(&idx)).unwrap();
+        assert!(check_file(&r, &out, false).is_ok(), "файл и индекс целы");
+        assert_eq!(check_file(&r, &out, true).unwrap_err(), FileProblem::Secrets);
+        put(fs, name, out.clone());
+        out
+    }
+
+    #[test]
+    fn shift_uses_deep_check() {
+        for (case, slot) in [("шифротекст текущего пароля", 0usize), ("шифротекст элемента истории", 1)] {
+            for g in GENS {
+                let (fs, ring, _) = prepared();
+                if slot == 1
+                    && !check_file(&ring.saved.borrow().clone().unwrap(), &bytes_of(&fs, g), true).unwrap().1.entries.iter().any(|e| !e.history.is_empty())
+                {
+                    continue; // в этом поколении ещё нет истории
+                }
+                let damaged = damage_secret_keep_file_valid(&fs, &ring, g, slot);
+                let (mut v, _) = reopen(&fs, &ring).unwrap();
+                v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+                let expect = content(&v);
+                let rep = v.save().unwrap();
+                let q = format!("{g}.corrupt-1");
+                println!("{case}, {g}: отложено {:?}", rep.quarantined);
+                assert_eq!(rep.quarantined, vec![q.clone()], "{case} {g}");
+                assert_eq!(bytes_of(&fs, &q), damaged, "{case} {g}: сохранён побайтно");
+                let r = ring.saved.borrow().clone().unwrap();
+                for gg in GENS {
+                    if let Some(b) = fs.files.borrow().get(&dir().join(gg)) {
+                        assert!(check_file(&r, b, true).is_ok(), "{case} {g}: {gg} не проходит глубокую проверку");
+                    }
+                }
+                assert_eq!(content(&reopen(&fs, &ring).unwrap().0), expect);
+            }
+        }
+    }
+
+    #[test]
+    fn promotion_waits_until_history_is_prepared() {
+        type Fault = (&'static str, bool, Rule);
+        let faults: [Fault; 3] = [
+            ("ошибка чтения .2 перед сдвигом", false, Rule { op: "read", name: "vault.atv.2", code: 1117, times: 1, after: 0 }),
+            ("ошибка списка папки при переносе", true, Rule { op: "list", name: "vault", code: 1117, times: usize::MAX, after: 0 }),
+            ("ошибка переноса повреждённой .2", true, Rule { op: "rename", name: "vault.atv.2", code: 5, times: usize::MAX, after: 0 }),
+        ];
+        for (case, damage_g2, rule) in faults {
+            let (fs, ring, expect) = with_pending_tmp();
+            if damage_g2 {
+                fs.files.borrow_mut().get_mut(&dir().join(GENS[1])).unwrap()[0] ^= 0xFF;
+            }
+            let snap = fs.snapshot();
+            let disk = MemFs { files: fs.files.clone(), rules: vec![rule], ..Default::default() };
+            let rs = MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), ..Default::default() };
+            let (mut v, rep) = V::open_fast(disk, rs, dir(), rng()).unwrap();
+            println!("{case}: promotion_pending={}, причина: {:?}", rep.promotion_pending, rep.notes);
+            assert!(rep.promotion_pending && !rep.promoted_tmp, "{case}");
+            assert_eq!(*fs.files.borrow(), *snap.borrow(), "{case}: vault.atv, .1–.3 и .tmp не тронуты");
+            assert_eq!(content(&v), expect, "{case}: в памяти новейшие данные из .tmp");
+            // Запись запрещена, пока .tmp не доведён: ни сохранение, ни ротация ничего не пишут.
+            if damage_g2 {
+                v.add_entry("https://e.example", "e", "", b"q", 5).unwrap();
+                assert_eq!(v.save().unwrap_err(), VaultError::PromotionPending, "{case}");
+                assert_eq!(v.rotate().unwrap_err(), VaultError::PromotionPending, "{case}");
+                assert_eq!(*fs.files.borrow(), *snap.borrow(), "{case}: диск не тронут попытками записи");
+            }
+            drop(v);
+            // Причина устранена — повторное открытие доводит .tmp, данные доступны.
+            let (v2, rep2) = reopen(&fs, &ring).unwrap();
+            assert!(rep2.promoted_tmp && !rep2.promotion_pending, "{case}");
+            assert_eq!(content(&v2), expect, "{case}");
+            assert!(!names(&fs).contains(&MAIN_TMP.to_string()), "{case}");
+            if damage_g2 {
+                assert_eq!(bytes_of(&fs, "vault.atv.2.corrupt-1"), snap.borrow()[&dir().join(GENS[1])], "{case}");
+            }
+            let r = ring.saved.borrow().clone().unwrap();
+            for gg in GENS {
+                if let Some(b) = fs.files.borrow().get(&dir().join(gg)) {
+                    assert!(check_file(&r, b, true).is_ok(), "{case}: {gg}");
+                }
+            }
+        }
+        // Причина устранена без переоткрытия (ошибка была разовой): save() сам доводит .tmp
+        // и затем сохраняет — новые данные не потеряны.
+        let (fs, ring, _) = with_pending_tmp();
+        let disk =
+            MemFs { files: fs.files.clone(), rules: vec![Rule { op: "read", name: "vault.atv.2", code: 1117, times: 1, after: 0 }], ..Default::default() };
+        let rs = MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), ..Default::default() };
+        let (mut v, rep) = V::open_fast(disk, rs, dir(), rng()).unwrap();
+        assert!(rep.promotion_pending);
+        v.add_entry("https://e.example", "e", "", b"q", 5).unwrap();
+        let expect = content(&v);
+        v.save().unwrap();
+        assert_eq!(content(&reopen(&fs, &ring).unwrap().0), expect);
+    }
+
+    #[test]
+    fn partial_shift_retry_loses_nothing_more() {
+        // .2 → .3 прошёл, .1 → .2 нет: доведение отложено. Повтор даёт ровно ту историю, что
+        // и один успешный сдвиг: .1 = прежний vault.atv, .2 = прежняя .1, .3 = прежняя .2.
+        let (fs, ring, expect) = with_pending_tmp();
+        let (m0, g1, g2) = (bytes_of(&fs, MAIN), bytes_of(&fs, GENS[0]), bytes_of(&fs, GENS[1]));
+        let disk = MemFs {
+            files: fs.files.clone(),
+            rules: vec![Rule { op: "rename", name: "vault.atv.1", code: 5, times: usize::MAX, after: 0 }],
+            ..Default::default()
+        };
+        let rs = MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), ..Default::default() };
+        let (_, rep) = V::open_fast(disk, rs, dir(), rng()).unwrap();
+        assert!(rep.promotion_pending);
+        assert_eq!(bytes_of(&fs, MAIN), m0, "vault.atv не перезаписан");
+        assert!(!names(&fs).contains(&"vault.atv.1.tmp".to_string()));
+        let (v, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.promoted_tmp);
+        assert_eq!((bytes_of(&fs, GENS[0]), bytes_of(&fs, GENS[1]), bytes_of(&fs, GENS[2])), (m0, g1, g2));
+        assert_eq!(content(&v), expect);
     }
 }

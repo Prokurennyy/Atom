@@ -49,6 +49,10 @@ pub enum VaultError {
     /// Ротация остановлена ДО удаления старых ключей: состояние файла `file` нельзя
     /// установить достоверно. Ключи и сам файл не тронуты; ротация остаётся незавершённой.
     RotationBlocked { file: &'static str, problem: FileProblem },
+    /// Есть проверенный `vault.atv.tmp` новее `vault.atv`, но подготовить историю для его
+    /// доведения не удалось. Запись запрещена, пока он не доведён: иначе он был бы потерян
+    /// или `vault.atv` перезаписан без истории. Файлы не тронуты.
+    PromotionPending,
 }
 
 /// Что не так с файлом хранилища. Без данных.
@@ -101,6 +105,7 @@ impl fmt::Display for VaultError {
             VaultError::NoReadableVault => write!(f, "ни одна версия хранилища не открылась"),
             VaultError::AlreadyExists => write!(f, "хранилище уже существует"),
             VaultError::Verify(p) => write!(f, "записанный файл не прошёл проверку: {p}"),
+            VaultError::PromotionPending => write!(f, "незавершённое сохранение ожидает доведения: история не подготовлена"),
             VaultError::RotationBlocked { file, problem } => {
                 write!(f, "ротация остановлена до удаления старых ключей: {file} — {problem}")
             }
