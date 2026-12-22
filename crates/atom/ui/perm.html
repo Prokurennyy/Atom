@@ -1,0 +1,108 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0a0a;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: #f2f2f2; user-select: none; }
+  @keyframes pop { from { opacity: 0; transform: scale(.92) translateY(-8px); } to { opacity: 1; transform: none; } }
+  .card { position: absolute; inset: 0; box-sizing: border-box; padding: 16px; background: #141414; border: 1px solid #2c2c2c;
+    border-radius: 22px; box-shadow: inset 0 1px 0 rgba(255,255,255,.1); animation: pop .3s cubic-bezier(.34,1.6,.5,1); transform-origin: top left;
+    display: flex; flex-direction: column; }
+  .head { display: flex; gap: 12px; align-items: flex-start; }
+  .icon { flex: none; width: 36px; height: 36px; border-radius: 12px; background: #222; border: 1px solid #2f2f2f; display: flex; align-items: center; justify-content: center; }
+  h1 { font-size: 14px; font-weight: 600; margin: 0; line-height: 1.35; }
+  .site { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px; color: #fff; word-break: break-all; margin-top: 3px; user-select: text; }
+  p { font-size: 12px; color: #9a9a9a; margin: 10px 0 0; line-height: 1.5; }
+  label { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: #cfcfcf; margin-top: 12px; cursor: pointer; }
+  input[type=checkbox] { appearance: none; width: 16px; height: 16px; border-radius: 5px; border: 1px solid #555; margin: 0; display: grid; place-items: center; }
+  input[type=checkbox]:checked { background: #f2f2f2; border-color: #f2f2f2; }
+  input[type=checkbox]:checked::after { content: ''; width: 8px; height: 4px; border-left: 2px solid #0a0a0a; border-bottom: 2px solid #0a0a0a; transform: rotate(-45deg) translate(1px, -1px); }
+  input[type=checkbox]:focus-visible { outline: 2px solid #8a8a8a; outline-offset: 2px; }
+  .row { display: flex; gap: 8px; margin-top: auto; padding-top: 12px; }
+  button { flex: 1; height: 34px; border-radius: 12px; font: inherit; font-size: 13px; cursor: pointer;
+    transition: transform .28s cubic-bezier(.34,1.7,.5,1), background .15s; }
+  button:active { transform: scale(.96); }
+  #deny { background: #f2f2f2; color: #0a0a0a; border: 0; } #deny:hover { background: #d9d9d9; }
+  #allow { background: transparent; color: #f2f2f2; border: 1px solid #4a4a4a; } #allow:hover { background: #1f1f1f; }
+  button:focus-visible { outline: 2px solid #8a8a8a; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="head"><div class="icon" id="icon"></div><div><h1 id="title"></h1><div class="site" id="site"></div></div></div>
+  <p id="hint"></p>
+  <label><input type="checkbox" id="remember"><span id="rememberText"></span></label>
+  <div class="row"><button id="deny"></button><button id="allow"></button></div>
+</div>
+<script>
+  const TOKEN = '__ATOM_TOKEN__';
+  const send = (cmd, arg) => window.ipc.postMessage(TOKEN + '|' + cmd + '|' + JSON.stringify(arg));
+  const D = __ATOM_DATA__;
+  const T = {
+    ru: { deny: 'Запретить', allow: 'Разрешить', remember: 'Запомнить для этого сайта',
+      camera: ['Сайт просит доступ к камере', 'Сайт сможет видеть изображение с камеры, пока вкладка открыта.'],
+      microphone: ['Сайт просит доступ к микрофону', 'Сайт сможет слышать звук с микрофона, пока вкладка открыта.'],
+      geolocation: ['Сайт просит ваше местоположение', 'Windows определит примерное место по сети или GPS и передаст его сайту.'],
+      notifications: ['Сайт хочет показывать уведомления', 'Уведомления могут приходить, даже когда вкладка в фоне.'],
+      sensors: ['Сайт просит доступ к датчикам', 'Датчики движения, ориентации и освещённости устройства.'],
+      clipboard: ['Сайт хочет прочитать буфер обмена', 'Сайт увидит то, что вы скопировали: текст, ссылки, возможно пароли.'],
+      downloads: ['Сайт хочет скачать несколько файлов', 'Сайт начал несколько загрузок подряд. Каждая программа всё равно попросит подтверждения.'],
+      files: ['Сайт хочет изменять файлы', 'Только те файлы и папки, которые вы сами выберете в окне Windows.'],
+      fonts: ['Сайт просит список шрифтов', 'По установленным шрифтам сайт может отличить ваш компьютер от других.'],
+      windows: ['Сайт хочет управлять окнами', 'Размещать свои окна на ваших мониторах.'],
+      other: ['Сайт просит особое разрешение', 'Atom не знает, что это за разрешение. Если не уверены — запретите.'] },
+    uk: { deny: 'Заборонити', allow: 'Дозволити', remember: 'Запам’ятати для цього сайту',
+      camera: ['Сайт просить доступ до камери', 'Сайт зможе бачити зображення з камери, поки вкладка відкрита.'],
+      microphone: ['Сайт просить доступ до мікрофона', 'Сайт зможе чути звук із мікрофона, поки вкладка відкрита.'],
+      geolocation: ['Сайт просить ваше місцезнаходження', 'Windows визначить приблизне місце за мережею або GPS і передасть його сайту.'],
+      notifications: ['Сайт хоче показувати сповіщення', 'Сповіщення можуть надходити, навіть коли вкладка у фоні.'],
+      sensors: ['Сайт просить доступ до датчиків', 'Датчики руху, орієнтації й освітленості пристрою.'],
+      clipboard: ['Сайт хоче прочитати буфер обміну', 'Сайт побачить те, що ви скопіювали: текст, посилання, можливо паролі.'],
+      downloads: ['Сайт хоче завантажити кілька файлів', 'Сайт почав кілька завантажень поспіль. Кожна програма однаково попросить підтвердження.'],
+      files: ['Сайт хоче змінювати файли', 'Лише ті файли й теки, які ви самі виберете у вікні Windows.'],
+      fonts: ['Сайт просить список шрифтів', 'За встановленими шрифтами сайт може відрізнити ваш комп’ютер від інших.'],
+      windows: ['Сайт хоче керувати вікнами', 'Розміщувати свої вікна на ваших моніторах.'],
+      other: ['Сайт просить особливий дозвіл', 'Atom не знає, що це за дозвіл. Якщо не впевнені — забороніть.'] },
+    en: { deny: 'Block', allow: 'Allow', remember: 'Remember for this site',
+      camera: ['This site wants to use your camera', 'The site can see your camera while the tab is open.'],
+      microphone: ['This site wants to use your microphone', 'The site can hear your microphone while the tab is open.'],
+      geolocation: ['This site wants your location', 'Windows estimates your location from the network or GPS and gives it to the site.'],
+      notifications: ['This site wants to show notifications', 'Notifications can arrive even when the tab is in the background.'],
+      sensors: ['This site wants to use motion sensors', 'Motion, orientation and light sensors of your device.'],
+      clipboard: ['This site wants to read your clipboard', 'The site will see what you copied: text, links, possibly passwords.'],
+      downloads: ['This site wants to download several files', 'The site started several downloads in a row. Programs still ask for confirmation.'],
+      files: ['This site wants to edit files', 'Only the files and folders you pick yourself in the Windows window.'],
+      fonts: ['This site wants your list of fonts', 'Installed fonts can tell your computer apart from others.'],
+      windows: ['This site wants to manage windows', 'Place its windows on your monitors.'],
+      other: ['This site asks for a special permission', 'Atom doesn’t know this permission. If unsure, block it.'] }
+  };
+  const L = T[('__ATOM_LANG__' || 'en').slice(0, 2)] || T.en;
+  const ICON = {
+    camera: '<path d="M15 10l5-3v10l-5-3z"/><rect x="3" y="6" width="12" height="12" rx="2"/>',
+    microphone: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+    geolocation: '<path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/>',
+    notifications: '<path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 20a2 2 0 0 0 4 0"/>',
+    clipboard: '<rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4h6v3H9z"/>',
+    downloads: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+    files: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+    other: '<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/>'
+  };
+  const k = L[D.kind] ? D.kind : 'other';
+  const $ = (id) => document.getElementById(id);
+  $('icon').innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#f2f2f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + (ICON[k] || ICON.other) + '</svg>';
+  $('title').textContent = L[k][0];
+  $('site').textContent = D.origin;
+  $('hint').textContent = L[k][1];
+  $('rememberText').textContent = L.remember;
+  $('remember').checked = !!D.remember;
+  $('deny').textContent = L.deny; $('allow').textContent = L.allow;
+  const answer = (allow) => send('perm_answer', { allow, remember: $('remember').checked });
+  $('deny').addEventListener('click', () => answer(false));
+  $('allow').addEventListener('click', () => answer(true));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') send('popup_close', ''); });
+  $('deny').focus(); // Enter по умолчанию — «Запретить»
+</script>
+</body>
+</html>

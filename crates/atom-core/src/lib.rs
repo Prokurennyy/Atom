@@ -10,6 +10,7 @@ pub mod ipc;
 pub mod launch;
 pub mod navigation;
 pub mod omnibox;
+pub mod permissions;
 pub mod privacy;
 pub mod session;
 pub mod settings;

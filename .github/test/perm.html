@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>perm</title>
+<p>Проверка разрешений: уведомления и геолокация.</p>
+<script>
+setTimeout(async () => {
+  let n = 'error';
+  try { n = await Notification.requestPermission(); } catch (_) {}
+  document.title = 'notif:' + n;
+  navigator.geolocation.getCurrentPosition(() => {}, () => {});
+  setTimeout(async () => {
+    let g = 'error';
+    try { g = (await navigator.permissions.query({ name: 'geolocation' })).state; } catch (_) {}
+    document.title = 'notif:' + n + ' geo:' + g;
+  }, 5000);
+}, 1500);
+</script>

@@ -41,6 +41,7 @@ const BOOKMARKS_HTML: &str = include_str!("../ui/bookmarks.html");
 const DOWNLOADS_HTML: &str = include_str!("../ui/downloads.html");
 const CONFIRM_HTML: &str = include_str!("../ui/confirm.html");
 const DLPANEL_HTML: &str = include_str!("../ui/dlpanel.html");
+const PERM_HTML: &str = include_str!("../ui/perm.html");
 
 /// Загрузка в списке «Загрузки».
 #[derive(Debug, Clone, Serialize)]
@@ -153,6 +154,11 @@ pub fn menu(token: &str, lang: &str) -> String {
 /// Окно подтверждения программы; `data` — `{name, host, size}`.
 pub fn confirm(token: &str, lang: &str, data: &serde_json::Value) -> String {
     fill(CONFIRM_HTML, token, lang).replace("__ATOM_DATA__", &script_json(data))
+}
+
+/// Окно разрешения сайта; `data` — `{kind, origin, remember}`.
+pub fn perm(token: &str, lang: &str, data: &serde_json::Value) -> String {
+    fill(PERM_HTML, token, lang).replace("__ATOM_DATA__", &script_json(data))
 }
 
 /// Панель загрузок; `data` — список последних загрузок.

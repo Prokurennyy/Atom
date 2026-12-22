@@ -29,7 +29,7 @@ use atom_core::{
     ipc::{self, Key, PendingKey, RateLimit, Signal},
     launch::{self, Launch},
     navigation::{self, Nav},
-    omnibox,
+    omnibox, permissions,
     session::{SavedTab, SavedWindow, Session},
     settings::{SearchEngine, Settings},
     sleep::{self, Stage, Step},
@@ -92,6 +92,14 @@ enum UserEvent {
     Popup,
     /// Сайт начинает загрузку; сам запрос ждёт в `App::download_asks`.
     DownloadAsk,
+    /// Сайт просит разрешение; сам запрос ждёт в `App::perm_asks`.
+    PermissionAsk,
+    /// Сохранённые решения о разрешениях (вид, источник, разрешено) — для настроек.
+    PermissionList(Vec<(i32, String, bool)>),
+    /// Обновить список разрешений в открытых настройках.
+    PermissionRefresh,
+    /// Сбросить все эти сохранённые решения.
+    PermissionResetAll(Vec<(i32, String, bool)>),
     /// Ход загрузки: id, скачано, всего.
     DownloadProgress(u64, u64, Option<u64>),
     /// Загрузка закончилась: id, успех, итоговый путь.
@@ -203,6 +211,8 @@ enum PopupKind {
     Confirm,
     /// Панель загрузок (открывается сама на каждую загрузку).
     Downloads,
+    /// Запрос разрешения сайта (камера, микрофон, геолокация…).
+    Permission,
 }
 
 struct App {
@@ -232,6 +242,12 @@ struct App {
     download_ops: HashMap<u64, engine::DownloadHandle>,
     /// Проверочный режим: когда ответить в окне подтверждения.
     test_confirm_at: Option<Instant>,
+    /// Запросы разрешений от сайтов: ждут, пока их вкладка станет активной.
+    perm_asks: Rc<RefCell<VecDeque<(u64, engine::PermissionAsk)>>>,
+    /// Запрос, по которому сейчас открыто окно разрешения.
+    asking_perm: Option<(u64, engine::PermissionAsk)>,
+    /// Проверочный режим: когда ответить в окне разрешения.
+    test_perm_at: Option<Instant>,
     /// Запросы сайтов на новое окно, ждущие вкладку (по порядку).
     popups: Rc<RefCell<VecDeque<engine::Popup>>>,
     /// Панели окон сайтов, ставших загрузкой: вкладки уже нет, панель живёт до конца загрузки.
@@ -370,6 +386,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         confirming: None,
         download_ops: HashMap::new(),
         test_confirm_at: None,
+        perm_asks: Rc::default(),
+        asking_perm: None,
+        test_perm_at: None,
         building_popup: false,
         parked: Vec::new(),
         last_window: saved,
@@ -465,9 +484,30 @@ impl App {
         match event {
             UserEvent::Message { from, trusted, text } => self.on_message(from, trusted, &text),
             UserEvent::PageLoaded(id) => self.on_page_changed(id),
-            UserEvent::Title(id, title) => self.on_title(id, title),
+            UserEvent::Title(id, title) => {
+                testhooks::log(&format!("title tab={id} {title}"));
+                self.on_title(id, title)
+            }
             UserEvent::Popup => self.on_popup(),
             UserEvent::DownloadAsk => self.next_download_ask(),
+            UserEvent::PermissionAsk => self.next_perm_ask(),
+            UserEvent::PermissionList(list) => self.push_permissions(list),
+            UserEvent::PermissionRefresh => self.refresh_permissions(),
+            UserEvent::PermissionResetAll(list) => {
+                let left = Rc::new(std::cell::Cell::new(list.len()));
+                if list.is_empty() {
+                    self.refresh_permissions();
+                }
+                for (kind, origin, _) in list {
+                    let (p, left) = (self.proxy.clone(), left.clone());
+                    engine::reset_permission(&self.bar, kind, &origin, move || {
+                        left.set(left.get() - 1);
+                        if left.get() == 0 {
+                            let _ = p.send_event(UserEvent::PermissionRefresh);
+                        }
+                    });
+                }
+            }
             UserEvent::DownloadProgress(id, got, total) => self.on_download_progress(id, got, total),
             UserEvent::Key(_, key) => self.on_key(&key.name()),
             UserEvent::DownloadFinished(id, ok, path) => self.on_download_finished(id, ok, path),
@@ -529,6 +569,10 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if self.test_perm_at.is_some_and(|t| Instant::now() >= t) {
+            self.test_perm_at = None;
+            self.on_perm_answer(hooks.perm == Some(true), true);
         }
         if self.test_confirm_at.is_some_and(|t| Instant::now() >= t) {
             self.test_confirm_at = None;
@@ -774,6 +818,29 @@ impl App {
             "clear_passwords" => engine::clear(&self.bar, engine::Clear::Passwords),
             "download_open" | "download_show" => self.open_download(id_arg, cmd == "download_show"),
             "testval" if from == Source::Bar && testhooks::get().active => testhooks::log(&format!("testval={arg}")),
+            // Ответ принимается только из окна разрешения, не со страниц Atom и не с сайтов.
+            "perm_answer" if from == Source::Popup && matches!(self.popup, Some((PopupKind::Permission, _))) => {
+                let v: serde_json::Value = serde_json::from_str(arg).unwrap_or_default();
+                let allow = v.get("allow").and_then(|x| x.as_bool()).unwrap_or(false);
+                let remember = v.get("remember").and_then(|x| x.as_bool()).unwrap_or(false);
+                self.on_perm_answer(allow, remember);
+            }
+            "perm_list" if matches!(from, Source::Tab(_)) => self.refresh_permissions(),
+            "perm_reset" if matches!(from, Source::Tab(_)) => {
+                let v: serde_json::Value = serde_json::from_str(arg).unwrap_or_default();
+                if let (Some(kind), Some(origin)) = (v.get("kind").and_then(|x| x.as_i64()), v.get("origin").and_then(|x| x.as_str())) {
+                    let p = self.proxy.clone();
+                    engine::reset_permission(&self.bar, kind as i32, origin, move || {
+                        let _ = p.send_event(UserEvent::PermissionRefresh);
+                    });
+                }
+            }
+            "perm_reset_all" if matches!(from, Source::Tab(_)) => {
+                let p = self.proxy.clone();
+                engine::list_permissions(&self.bar, move |list| {
+                    let _ = p.send_event(UserEvent::PermissionResetAll(list));
+                });
+            }
             "dl_cancel" => {
                 if let Some(op) = self.download_ops.get(&id_arg) {
                     op.cancel();
@@ -974,6 +1041,12 @@ impl App {
         }
         // Ссылки «в новой вкладке» открываются в этой панели как окно сайта (Referer,
         // связь с открывшей страницей, формы — как в Chrome).
+        // Разрешения: движок ждёт решения человека в окне Atom.
+        let (perms, p_perm) = (self.perm_asks.clone(), self.proxy.clone());
+        engine::on_permission(&view, move |ask| {
+            perms.borrow_mut().push_back((id, ask));
+            let _ = p_perm.send_event(UserEvent::PermissionAsk);
+        });
         // Загрузки: движок ждёт решения Atom (подтверждение программы, «Сохранить как»).
         let (asks, p_ask) = (self.download_asks.clone(), self.proxy.clone());
         engine::on_download_starting(&view, move |ask| {
@@ -1043,6 +1116,9 @@ impl App {
 
     fn activate(&mut self, id: u64) {
         let Some(idx) = self.index(id) else { return };
+        if !self.perm_asks.borrow().is_empty() {
+            let _ = self.proxy.send_event(UserEvent::PermissionAsk); // запросы этой вкладки
+        }
         let now = Instant::now();
         if self.active != id {
             // Прошлая вкладка уходит на лестницу сна.
@@ -1540,6 +1616,15 @@ impl App {
                 pages::confirm(&self.token, &lang, &self.confirm_data(ask))
             }
             PopupKind::Downloads => pages::dlpanel(&self.token, &lang, &self.download_panel_data()),
+            PopupKind::Permission => {
+                let Some((_, ask)) = &self.asking_perm else { return };
+                let data = serde_json::json!({
+                    "kind": permissions::kind_id(ask.kind),
+                    "origin": permissions::origin(&ask.uri).unwrap_or_default(),
+                    "remember": permissions::remember_by_default(ask.kind),
+                });
+                pages::perm(&self.token, &lang, &data)
+            }
         };
         let args = pages::STARTED_ARGS.get().cloned().unwrap_or_default();
         let proxy = self.proxy.clone();
@@ -1567,7 +1652,7 @@ impl App {
             let js = match kind {
                 PopupKind::Memory => "atom.setMemoryOpen(true)",
                 PopupKind::Menu => "atom.setMenuOpen(true)",
-                PopupKind::Suggest | PopupKind::Confirm | PopupKind::Downloads => "0",
+                PopupKind::Suggest | PopupKind::Confirm | PopupKind::Downloads | PopupKind::Permission => "0",
             };
             let _ = self.bar.evaluate_script(&format!("window.atom && {js}"));
             if kind == PopupKind::Memory {
@@ -1587,6 +1672,15 @@ impl App {
                 }
                 let p = self.proxy.clone();
                 let _ = p.send_event(UserEvent::DownloadAsk); // следующая в очереди
+            }
+            if kind == PopupKind::Permission {
+                // Окно закрыли, не ответив: запрещаем без запоминания, сайт спросит снова.
+                if let Some((_, ask)) = self.asking_perm.take() {
+                    testhooks::log(&format!("perm-dismiss kind={} uri={}", permissions::kind_id(ask.kind), ask.uri));
+                    engine::finish_permission(ask, false, false);
+                }
+                let _ = self.proxy.send_event(UserEvent::PermissionAsk);
+                let _ = self.proxy.send_event(UserEvent::DownloadAsk);
             }
             if kind == PopupKind::Suggest {
                 self.suggestions.clear();
@@ -1714,7 +1808,7 @@ impl App {
     /// Следующая загрузка из очереди: подтверждение (для программ), место, приём.
     /// Пока открыто окно подтверждения, остальные ждут.
     fn next_download_ask(&mut self) {
-        while self.confirming.is_none() {
+        while self.confirming.is_none() && self.asking_perm.is_none() {
             let Some((tab, ask)) = self.download_asks.borrow_mut().pop_front() else { return };
             let name = file_name(&ask.path, &ask.url);
             testhooks::log(&format!("download-ask tab={tab} url={} name={name}", ask.url));
@@ -1748,6 +1842,80 @@ impl App {
         } else {
             engine::cancel_download(ask);
             self.drop_blank_popup(tab, None);
+        }
+        let _ = self.proxy.send_event(UserEvent::PermissionAsk);
+    }
+
+    /// Следующий запрос разрешения: только от активной вкладки, по одному, и пока не
+    /// открыто окно подтверждения загрузки. Остальные ждут, пока их вкладку откроют.
+    fn next_perm_ask(&mut self) {
+        if self.asking_perm.is_some() || self.confirming.is_some() {
+            return;
+        }
+        let pending: Vec<_> = self.perm_asks.borrow_mut().drain(..).collect();
+        let mut keep = VecDeque::new();
+        for (tab, ask) in pending {
+            if self.index(tab).is_none() {
+                engine::finish_permission(ask, false, false); // вкладку уже закрыли
+                continue;
+            }
+            match permissions::policy(ask.kind, &ask.uri, pages::ORIGIN) {
+                permissions::Policy::Deny => {
+                    testhooks::log(&format!("perm-deny-auto kind={} uri={}", permissions::kind_id(ask.kind), ask.uri));
+                    engine::finish_permission(ask, false, false);
+                }
+                permissions::Policy::Engine => engine::finish_permission_default(ask),
+                permissions::Policy::Ask if tab == self.active && self.asking_perm.is_none() => {
+                    testhooks::log(&format!("perm-ask kind={} uri={} user={}", permissions::kind_id(ask.kind), ask.uri, ask.user_initiated));
+                    self.asking_perm = Some((tab, ask));
+                }
+                permissions::Policy::Ask => keep.push_back((tab, ask)),
+            }
+        }
+        self.perm_asks.borrow_mut().extend(keep);
+        if self.asking_perm.is_some() {
+            self.toggle_popup(PopupKind::Permission);
+            if !matches!(self.popup, Some((PopupKind::Permission, _))) {
+                if let Some((_, ask)) = self.asking_perm.take() {
+                    engine::finish_permission(ask, false, false); // окно не открылось — не разрешаем
+                }
+            } else if testhooks::get().perm.is_some() {
+                self.test_perm_at = Some(Instant::now() + Duration::from_millis(1500));
+            }
+        }
+    }
+
+    fn on_perm_answer(&mut self, allow: bool, remember: bool) {
+        let Some((_, ask)) = self.asking_perm.take() else { return };
+        testhooks::log(&format!("perm-answer kind={} allow={allow} remember={remember} uri={}", permissions::kind_id(ask.kind), ask.uri));
+        engine::finish_permission(ask, allow, remember);
+        self.close_popup();
+        let _ = self.proxy.send_event(UserEvent::PermissionAsk);
+        let _ = self.proxy.send_event(UserEvent::DownloadAsk);
+    }
+
+    /// Попросить у движка сохранённые решения и показать их в открытых настройках.
+    fn refresh_permissions(&self) {
+        let p = self.proxy.clone();
+        engine::list_permissions(&self.bar, move |list| {
+            let _ = p.send_event(UserEvent::PermissionList(list));
+        });
+    }
+
+    fn push_permissions(&self, list: Vec<(i32, String, bool)>) {
+        testhooks::log(&format!("perm-list n={}", list.len()));
+        let rows: Vec<_> = list
+            .iter()
+            .filter(|(k, _, _)| *k != permissions::AUTOPLAY)
+            .map(|(k, o, allow)| serde_json::json!({ "kind": k, "id": permissions::kind_id(*k), "origin": o, "allow": allow }))
+            .collect();
+        let js = format!("window.atom && atom.setPermissions && atom.setPermissions({})", pages::script_json(&serde_json::json!(rows)));
+        for t in &self.tabs {
+            if t.url.starts_with(pages::SETTINGS_URL) {
+                if let Some(v) = &t.view {
+                    let _ = v.evaluate_script(&js);
+                }
+            }
         }
     }
 
@@ -2396,6 +2564,13 @@ fn popup_bounds(width: f64, kind: PopupKind, rows: usize) -> Rect {
         PopupKind::Menu | PopupKind::Suggest => (290.0, 372.0),
         PopupKind::Confirm => (330.0, 268.0),
         PopupKind::Downloads => (350.0, 96.0 + 58.0 * rows.max(1) as f64),
+        // У адресной строки, слева — как в Chrome: видно, какой сайт спрашивает.
+        PopupKind::Permission => {
+            return Rect {
+                position: LogicalPosition::new(96.0_f64.min((width - 340.0).max(0.0)), BAR_HEIGHT + 6.0).into(),
+                size: ViewSize::new(340.0, 236.0).into(),
+            };
+        }
     };
     Rect { position: LogicalPosition::new((width - w - 12.0).max(0.0), BAR_HEIGHT + 6.0).into(), size: ViewSize::new(w, h).into() }
 }

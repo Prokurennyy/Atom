@@ -50,8 +50,9 @@ mod imp {
     use std::time::Duration;
     use webview2_com::{
         take_pwstr, AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
-        ClearBrowsingDataCompletedHandler, DownloadStartingEventHandler, GetProcessExtendedInfosCompletedHandler, Microsoft::Web::WebView2::Win32::*,
-        NavigationCompletedEventHandler, NewWindowRequestedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
+        ClearBrowsingDataCompletedHandler, DownloadStartingEventHandler, GetNonDefaultPermissionSettingsCompletedHandler,
+        GetProcessExtendedInfosCompletedHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
+        PermissionRequestedEventHandler, SetPermissionStateCompletedHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
         WebResourceRequestedEventHandler,
     };
     use windows::Win32::System::Com::IStream;
@@ -217,6 +218,116 @@ mod imp {
                 let _ = popup.args.SetNewWindow(&view.webview());
             }
             let _ = popup.deferral.Complete();
+        }
+    }
+
+    /// Сайт просит разрешение (камера, микрофон, геолокация, уведомления…). Движок ждёт
+    /// ответа (`finish_permission`): своего окна у движка нет, решает человек в окне Atom.
+    pub struct PermissionAsk {
+        args: ICoreWebView2PermissionRequestedEventArgs,
+        deferral: ICoreWebView2Deferral,
+        /// Адрес кадра, который просит (может быть вложенная рамка).
+        pub uri: String,
+        /// Вид разрешения: значение `COREWEBVIEW2_PERMISSION_KIND`.
+        pub kind: i32,
+        /// Запрос после действия человека на странице (нажатие), а не сам по себе.
+        pub user_initiated: bool,
+    }
+
+    pub fn on_permission(view: &WebView, f: impl Fn(PermissionAsk) + 'static) {
+        let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                args.PermissionKind(&mut kind)?;
+                let mut user = BOOL::default();
+                let _ = args.IsUserInitiated(&mut user);
+                let deferral = args.GetDeferral()?;
+                f(PermissionAsk { args, deferral, uri, kind: kind.0, user_initiated: user.as_bool() });
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = view.webview().add_PermissionRequested(&handler, &mut token);
+        }
+    }
+
+    /// Ответ на запрос. `remember` — движок сохранит решение для этого сайта в профиле
+    /// (видно и сбрасывается в настройках Atom); иначе спросит снова в следующий раз.
+    pub fn finish_permission(ask: PermissionAsk, allow: bool, remember: bool) {
+        unsafe {
+            let state = if allow { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY };
+            if let Ok(a3) = ask.args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                let _ = a3.SetSavesInProfile(remember);
+            }
+            if let Ok(a2) = ask.args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
+                let _ = a2.SetHandled(true); // решение и для вложенных рамок, без окна движка
+            }
+            let _ = ask.args.SetState(state);
+            let _ = ask.deferral.Complete();
+        }
+    }
+
+    /// Не вмешиваться: решение движка по умолчанию.
+    pub fn finish_permission_default(ask: PermissionAsk) {
+        unsafe {
+            let _ = ask.deferral.Complete();
+        }
+    }
+
+    /// Сохранённые в профиле решения: (вид, источник, разрешено ли).
+    pub fn list_permissions(view: &WebView, done: impl FnOnce(Vec<(i32, String, bool)>) + 'static) {
+        let Some(p) = profile(view).and_then(|p| p.cast::<ICoreWebView2Profile4>().ok()) else {
+            done(Vec::new());
+            return;
+        };
+        let done = std::cell::RefCell::new(Some(done));
+        let handler = GetNonDefaultPermissionSettingsCompletedHandler::create(Box::new(move |res, list| {
+            let mut out = Vec::new();
+            if let (Ok(()), Some(list)) = (res.ok(), list) {
+                unsafe {
+                    let mut n = 0u32;
+                    let _ = list.Count(&mut n);
+                    for i in 0..n {
+                        let Ok(s) = list.GetValueAtIndex(i) else { continue };
+                        let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                        let mut origin = PWSTR::null();
+                        let mut state = COREWEBVIEW2_PERMISSION_STATE::default();
+                        if s.PermissionKind(&mut kind).is_ok() && s.PermissionOrigin(&mut origin).is_ok() && s.PermissionState(&mut state).is_ok() {
+                            out.push((kind.0, take_pwstr(origin), state == COREWEBVIEW2_PERMISSION_STATE_ALLOW));
+                        }
+                    }
+                }
+            }
+            if let Some(done) = done.borrow_mut().take() {
+                done(out);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = p.GetNonDefaultPermissionSettings(&handler);
+        }
+    }
+
+    /// Забыть решение: сайт снова спросит. `done` — после того, как движок применил.
+    pub fn reset_permission(view: &WebView, kind: i32, origin: &str, done: impl FnOnce() + 'static) {
+        let Some(p) = profile(view).and_then(|p| p.cast::<ICoreWebView2Profile4>().ok()) else {
+            done();
+            return;
+        };
+        let done = std::cell::RefCell::new(Some(done));
+        let handler = SetPermissionStateCompletedHandler::create(Box::new(move |_| {
+            if let Some(done) = done.borrow_mut().take() {
+                done();
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = p.SetPermissionState(COREWEBVIEW2_PERMISSION_KIND(kind), &HSTRING::from(origin), COREWEBVIEW2_PERMISSION_STATE_DEFAULT, &handler);
         }
     }
 
@@ -551,6 +662,20 @@ mod imp {
         pub fn cancel(&self) {}
     }
     pub fn on_download_starting(_: &WebView, _: impl Fn(DownloadAsk) + 'static) {}
+    pub struct PermissionAsk {
+        pub uri: String,
+        pub kind: i32,
+        pub user_initiated: bool,
+    }
+    pub fn on_permission(_: &WebView, _: impl Fn(PermissionAsk) + 'static) {}
+    pub fn finish_permission(_: PermissionAsk, _: bool, _: bool) {}
+    pub fn finish_permission_default(_: PermissionAsk) {}
+    pub fn list_permissions(_: &WebView, done: impl FnOnce(Vec<(i32, String, bool)>) + 'static) {
+        done(Vec::new())
+    }
+    pub fn reset_permission(_: &WebView, _: i32, _: &str, done: impl FnOnce() + 'static) {
+        done()
+    }
     pub fn cancel_download(_: DownloadAsk) {}
     pub fn finish_download(_: DownloadAsk, _: &Path, _: impl Fn(DownloadEvent) + 'static) -> Option<DownloadHandle> {
         None

@@ -23,6 +23,8 @@ pub struct Hooks {
     pub url: String,
     /// Ответ в окне подтверждения программы через 1,5 с: `confirm-save` / `confirm-cancel`.
     pub confirm: Option<bool>,
+    /// Ответ в окне разрешения через 1,5 с, с «Запомнить»: `perm-allow` / `perm-deny`.
+    pub perm: Option<bool>,
     /// Проверка набора в адресной строке: фокус на 6-й секунде, фоновая вкладка во время набора.
     pub typing: bool,
 }
@@ -44,6 +46,13 @@ pub fn get() -> &'static Hooks {
             crash_at_start: has("crash-at-start"),
             url: std::env::var("ATOM_TEST_URL").unwrap_or_else(|_| "about:blank".into()),
             typing: has("typing"),
+            perm: if has("perm-allow") {
+                Some(true)
+            } else if has("perm-deny") {
+                Some(false)
+            } else {
+                None
+            },
             confirm: if has("confirm-save") {
                 Some(true)
             } else if has("confirm-cancel") {

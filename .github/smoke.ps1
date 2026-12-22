@@ -336,6 +336,39 @@ public static class Fg { [DllImport("user32.dll")] public static extern bool Set
       Write-Host "::notice title=typing::напечатано «$text», в строке «$got»; подсказки открывались: $(@($lines | Where-Object { $_ -eq 'suggest-popup' }).Count)"
       if ($got -ne $text) { throw "[typing] в адресной строке «$got» вместо «$text»" }
     }
+    'perms' {
+      # Разрешения: окно Atom, ответ с «Запомнить», решения вспоминаются и видны в настройках.
+      $fail = @()
+      $page = 'http://127.0.0.1:8123/perm.html'
+      function Run-Perm($prof, $mode, $urls, $secs) {
+        $p = Start-Atom $prof $mode $urls
+        Watch $p $secs 'perms'
+        $p.CloseMainWindow() | Out-Null; Start-Sleep 3; if (-not $p.HasExited) { $p.Kill() }
+        $log = Join-Path $prof 'test.log'
+        $lines = Get-Content -ErrorAction SilentlyContinue $log | Where-Object { $_ -match '^(perm|title)' }
+        Remove-Item -ErrorAction SilentlyContinue $log
+        $lines | ForEach-Object { "[perms] $mode log: $_" }
+        ,$lines
+      }
+      # 1. Запретить с запоминанием.
+      $deny = New-Profile 'perm-deny'
+      $l = Run-Perm $deny 'perm-deny' @($page) 22
+      if (-not ($l -match '^perm-ask kind=notifications')) { $fail += 'нет окна для уведомлений' }
+      if (-not ($l -match 'notif:denied')) { $fail += 'уведомления не запрещены' }
+      # 2. Разрешить с запоминанием (новый профиль).
+      $allow = New-Profile 'perm-allow'
+      $l = Run-Perm $allow 'perm-allow' @($page) 22
+      if (-not ($l -match 'notif:granted')) { $fail += 'уведомления не разрешены' }
+      if (-not ($l -match 'geo:granted')) { $fail += 'геолокация не разрешена' }
+      # 3. Тот же профиль: окон нет, решения помнятся, список в настройках.
+      $l = Run-Perm $allow 'perm-none' @($page, 'https://atom.localhost/settings') 20
+      if ($l -match '^perm-ask') { $fail += 'спросил повторно, хотя решение запомнено' }
+      if (-not ($l -match 'notif:granted')) { $fail += 'решение не запомнилось' }
+      if (-not ($l -match '^perm-list n=[1-9]')) { $fail += 'настройки не показали сохранённые решения' }
+      foreach ($f in $fail) { Write-Host "::notice title=perms::НЕТ: $f" }
+      if ($fail) { throw "[perms] $($fail -join '; ')" }
+      Write-Host "::notice title=perms::окно, ответ, запоминание и список в настройках работают"
+    }
     default { throw "Неизвестный режим $Mode" }
   }
 } catch {
