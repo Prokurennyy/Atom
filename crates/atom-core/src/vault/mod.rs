@@ -53,6 +53,9 @@ pub enum VaultError {
     /// доведения не удалось. Запись запрещена, пока он не доведён: иначе он был бы потерян
     /// или `vault.atv` перезаписан без истории. Файлы не тронуты.
     PromotionPending,
+    /// Сдвиг истории начат и не закончен либо состояние `vault.atv.1.tmp` неоднозначно
+    /// (строка — причина). `vault.atv` не перезаписан; повтор продолжит с того же места.
+    HistoryPending(&'static str),
 }
 
 /// Что не так с файлом хранилища. Без данных.
@@ -106,6 +109,7 @@ impl fmt::Display for VaultError {
             VaultError::AlreadyExists => write!(f, "хранилище уже существует"),
             VaultError::Verify(p) => write!(f, "записанный файл не прошёл проверку: {p}"),
             VaultError::PromotionPending => write!(f, "незавершённое сохранение ожидает доведения: история не подготовлена"),
+            VaultError::HistoryPending(why) => write!(f, "сдвиг истории не завершён, vault.atv не перезаписан: {why}"),
             VaultError::RotationBlocked { file, problem } => {
                 write!(f, "ротация остановлена до удаления старых ключей: {file} — {problem}")
             }

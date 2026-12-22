@@ -11,6 +11,7 @@
 use super::crypto::{self, fresh_nonce, secret_aad, RandomSource, VaultKeys, NONCE_LEN};
 use super::format::{self, Entry, EntryId, Header, Index, Sealed, MAX_FILE, MAX_HISTORY, MAX_NOTE, MAX_ORIGIN, MAX_PASSWORD, MAX_USERNAME};
 use super::{FileProblem, Keyring, KeyringStore, RootKey, VaultError};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,8 @@ use zeroize::Zeroizing;
 
 pub const MAIN: &str = "vault.atv";
 pub const MAIN_TMP: &str = "vault.atv.tmp";
+/// Копия `vault.atv` для `.1`. Пока файл существует, сдвиг истории не закончен (маркер).
+pub const SHIFT_TMP: &str = "vault.atv.1.tmp";
 pub const GENS: [&str; 3] = ["vault.atv.1", "vault.atv.2", "vault.atv.3"];
 pub const GEN_HINT: &str = "vault.gen";
 
@@ -154,6 +157,9 @@ pub struct OpenReport {
     /// Доведение повторяется при следующем открытии и перед любой записью; до успеха
     /// `save()` и `rotate()` возвращают `PromotionPending`.
     pub promotion_pending: bool,
+    /// Сдвиг истории не завершён (причина в `notes`): `vault.atv.1.tmp` и поколения оставлены
+    /// как есть. Следующая запись сначала завершит сдвиг или вернёт `HistoryPending`.
+    pub history_pending: bool,
 }
 
 /// Итог подготовки истории.
@@ -163,10 +169,41 @@ enum Shift {
     Done,
     /// `vault.atv` нет: сдвигать нечего.
     NoMain,
-    /// Ничего не сдвинуто и не перезаписано (ошибка проверки, переноса или копии).
+    /// Ничего не сдвинуто и не перезаписано, незавершённого сдвига нет.
     NotShifted,
-    /// Сдвиг начат, но не закончен (ошибка переименования после копии).
+    /// Сдвиг не закончен или маркер `.1.tmp` неоднозначен. `vault.atv` перезаписывать нельзя:
+    /// по нему повтор узнаёт, с какого шага продолжать.
     Partial,
+}
+
+type Hash = [u8; 32];
+
+/// Прошлая версия перед сдвигом: отпечаток всех байт и поколение (`None` — повреждена).
+struct Slot {
+    hash: Hash,
+    generation: Option<u64>,
+}
+
+/// Что такое `vault.atv.1.tmp` относительно текущего `vault.atv`.
+enum Marker {
+    None,
+    /// Побайтно равен проверенному `vault.atv`.
+    Valid,
+    /// Обрывок копирования: начало `vault.atv`, дальше пусто или нули. Своих данных нет.
+    Torn,
+    /// Целый файл этого хранилища, но не копия `vault.atv` (поколение).
+    Other(u64),
+    /// Повреждён, чужой или подменён.
+    Unknown,
+}
+
+fn sha(b: &[u8]) -> Hash {
+    Sha256::digest(b).into()
+}
+
+fn is_torn_copy(marker: &[u8], main: &[u8]) -> bool {
+    let data = marker.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    marker.len() <= main.len() && main.starts_with(&marker[..data])
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -475,63 +512,241 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
     /// (с проверкой переноса). Если перенос не удался или файл не прочитался, история НЕ
     /// сдвигается вовсе: ни одно поколение не переименовывается и не перезаписывается.
     ///
-    /// Порядок (ревью 069e439): сначала копия `vault.atv → .1.tmp`, и только после неё
-    /// переименования. Так при любой ошибке до переименований не сдвинуто ничего, а повтор
-    /// после частичного сдвига не теряет ещё одно поколение.
+    /// Возобновляемый порядок (ревью f0783f5). Пусть M — `vault.atv`, A, B, C — `.1`–`.3`:
+    ///   S1: `.1.tmp`=M, A, B, C → S2: A, –, B → S3: –, A, B → готово: M, A, B, без `.1.tmp`.
+    /// Шаг определяется только по содержимому файлов, поэтому повтор безопасен:
+    ///   * `.1` побайтно равна `vault.atv` — сдвиг уже сделан;
+    ///   * `.N` переносится, только если её место нужно, то есть она занята и не равна
+    ///     `.N+1` (равна — перенос уже сделан, источник не убран). Из S3 `.2` не трогается.
+    ///
+    /// Начатый сдвиг — `Partial`: `vault.atv` перезаписывать нельзя, `.1.tmp` остаётся.
+    /// Непонятный `.1.tmp` — тоже `Partial`, до любых изменений на диске.
     fn shift_backups(&mut self, notes: &mut Vec<&'static str>, quarantined: &mut Vec<String>) -> Shift {
-        let main = self.path(MAIN);
-        if !self.fs.exists(&main) {
+        let main_p = self.path(MAIN);
+        let marker_p = self.path(SHIFT_TMP);
+        if !self.fs.exists(&main_p) {
             return Shift::NoMain;
         }
+        let had_marker = self.fs.exists(&marker_p);
+        // Отказ до первого переноса: при маркере сдвиг мог быть начат раньше.
+        let not_started = if had_marker { Shift::Partial } else { Shift::NotShifted };
         let delays = self.retry_delays;
-        for g in GENS {
-            let p = self.path(g);
-            if !self.fs.exists(&p) {
-                continue;
+
+        // 1. Только чтение: vault.atv, маркер, поколения.
+        let main = match retry(&mut self.fs, &delays, "сдвиг: чтение vault.atv", |fs| fs.read(&main_p, MAX_FILE)) {
+            Ok(b) => b,
+            Err(_) => {
+                notes.push("vault.atv не прочитался: история не сдвинута");
+                return not_started;
             }
-            // Глубокая проверка: каждый текущий пароль и каждый элемент истории открываются.
-            let damaged = match retry(&mut self.fs, &delays, "проверка прошлой версии", |fs| fs.read(&p, MAX_FILE)) {
-                Ok(bytes) => check_file(&self.ring, &bytes, true).is_err(),
-                Err(VaultError::Io { kind: io::ErrorKind::NotFound, .. }) => continue,
-                Err(VaultError::Io { kind: io::ErrorKind::InvalidData, .. }) => true,
+        };
+        let Ok((main_h, _)) = check_file(&self.ring, &main, true) else {
+            // Вызывающий держит проверенный vault.atv.tmp; повреждённый оригинал откладывается.
+            return match self.quarantine(MAIN) {
+                Ok(t) => {
+                    quarantined.push(t);
+                    Shift::NoMain
+                }
                 Err(_) => {
-                    notes.push("прошлая версия не прочиталась: история не сдвинута, файлы не тронуты");
-                    return Shift::NotShifted;
+                    notes.push("повреждённый vault.atv не удалось отложить");
+                    Shift::Partial
                 }
             };
-            if damaged {
+        };
+        let main_hash = sha(&main);
+        let mut marker = match self.classify_marker(&main) {
+            Ok(m) => m,
+            Err(_) => {
+                notes.push("vault.atv.1.tmp не прочитался: файлы не тронуты");
+                return Shift::Partial;
+            }
+        };
+        let mut slots: [Option<Slot>; 3] = [None, None, None];
+        for (i, g) in GENS.iter().enumerate() {
+            slots[i] = match self.read_slot(g) {
+                Ok(s) => s,
+                Err(_) => {
+                    notes.push("прошлая версия не прочиталась: история не сдвинута, файлы не тронуты");
+                    return not_started;
+                }
+            };
+        }
+        // Целый, но не равный vault.atv маркер понятен в одном случае: vault.atv был повреждён
+        // и заменён доведённым .tmp. Тогда место .1 свободно, а поколение — между .2 и vault.atv.
+        let fills_gap = match marker {
+            Marker::Other(g) => slots[0].is_none() && g < main_h.generation && slots[1].as_ref().is_none_or(|s| s.generation.is_some_and(|n| n < g)),
+            _ => false,
+        };
+        if matches!(marker, Marker::Unknown) || (matches!(marker, Marker::Other(_)) && !fills_gap) {
+            notes.push("vault.atv.1.tmp не соответствует vault.atv: состояние неоднозначно, файлы не тронуты");
+            return Shift::Partial;
+        }
+
+        // 2. Повреждённые поколения — в *.corrupt-N.
+        for (i, g) in GENS.iter().enumerate() {
+            if slots[i].as_ref().is_some_and(|s| s.generation.is_none()) {
                 match self.quarantine(g) {
                     Ok(t) => quarantined.push(t),
                     Err(_) => {
                         notes.push("повреждённую прошлую версию не удалось отложить: история не сдвинута, файлы не тронуты");
-                        return Shift::NotShifted;
+                        return not_started;
                     }
                 }
+                slots[i] = None;
             }
         }
-        let [g1, g2, g3] = GENS.map(|g| self.path(g));
-        let g1tmp = self.path("vault.atv.1.tmp");
-        if retry(&mut self.fs, &delays, "копия в .1.tmp", |fs| fs.copy_synced(&main, &g1tmp)).is_err() {
-            let _ = self.fs.remove(&g1tmp);
-            notes.push("копия текущей версии не создана: история не сдвинута");
-            return Shift::NotShifted;
+        if fills_gap {
+            let Ok(Some(slot)) = self.read_slot(SHIFT_TMP) else { return Shift::Partial };
+            if !self.move_file(SHIFT_TMP, GENS[0], &slot.hash) {
+                notes.push("прежний vault.atv.1.tmp не перенесён в .1");
+                return Shift::Partial;
+            }
+            slots[0] = Some(slot);
+            marker = Marker::None;
         }
-        if self.fs.exists(&g2) && retry(&mut self.fs, &delays, "сдвиг .2 → .3", |fs| fs.rename_replace(&g2, &g3)).is_err() {
-            let _ = self.fs.remove(&g1tmp);
-            notes.push("сдвиг .2 → .3 не удался: история не сдвинута");
-            return Shift::NotShifted;
+        let same = |a: &Option<Slot>, b: &Option<Slot>| matches!((a, b), (Some(a), Some(b)) if a.hash == b.hash);
+
+        // 3. Уже сделано (например, переименование прошло, но вернуло ошибку).
+        if slots[0].as_ref().is_some_and(|s| s.hash == main_hash) {
+            return self.drop_marker(notes);
         }
-        if self.fs.exists(&g1) && retry(&mut self.fs, &delays, "сдвиг .1 → .2", |fs| fs.rename_replace(&g1, &g2)).is_err() {
-            let _ = self.fs.remove(&g1tmp);
-            notes.push("сдвиг .1 → .2 не удался: история сдвинута частично");
+
+        // 4. Маркер: проверенная копия vault.atv.
+        if !matches!(marker, Marker::Valid) {
+            let copied = retry(&mut self.fs, &delays, "копия в .1.tmp", |fs| fs.copy_synced(&main_p, &marker_p)).is_ok()
+                && retry(&mut self.fs, &delays, "проверка .1.tmp", |fs| fs.read(&marker_p, MAX_FILE)).is_ok_and(|b| b == main);
+            if !copied {
+                notes.push("копия текущей версии не создана: история не сдвинута");
+                if had_marker {
+                    return Shift::Partial;
+                }
+                let _ = self.fs.remove(&marker_p);
+                return if self.fs.exists(&marker_p) { Shift::Partial } else { Shift::NotShifted };
+            }
+        }
+
+        // 5. Переносы, которые ещё нужны.
+        if let Some(s1) = slots[0].as_ref().filter(|_| !same(&slots[0], &slots[1])) {
+            if let Some(s2) = slots[1].as_ref().filter(|_| !same(&slots[1], &slots[2])) {
+                if !self.move_file(GENS[1], GENS[2], &s2.hash) {
+                    let untouched = self.slot_is(GENS[1], Some(&s2.hash)) && self.slot_is(GENS[2], slots[2].as_ref().map(|s| &s.hash));
+                    if untouched && !had_marker {
+                        let _ = self.fs.remove(&marker_p);
+                        if !self.fs.exists(&marker_p) {
+                            notes.push("сдвиг .2 → .3 не удался: история не сдвинута");
+                            return Shift::NotShifted;
+                        }
+                    }
+                    notes.push("сдвиг .2 → .3 не завершён: vault.atv.1.tmp оставлен для повтора");
+                    return Shift::Partial;
+                }
+            }
+            if !self.move_file(GENS[0], GENS[1], &s1.hash) {
+                notes.push("сдвиг .1 → .2 не завершён: vault.atv.1.tmp оставлен для повтора");
+                return Shift::Partial;
+            }
+        }
+        if !self.move_file(SHIFT_TMP, GENS[0], &main_hash) {
+            notes.push("последний шаг сдвига .1.tmp → .1 не завершён: vault.atv.1.tmp оставлен для повтора");
             return Shift::Partial;
         }
-        if retry(&mut self.fs, &delays, "переименование .1.tmp → .1", |fs| fs.rename_replace(&g1tmp, &g1)).is_err() {
-            let _ = self.fs.remove(&g1tmp);
-            notes.push("копия текущей версии в .1 не создана: история сдвинута частично");
-            return Shift::Partial;
+        self.drop_marker(notes)
+    }
+
+    fn read_slot(&mut self, name: &str) -> Result<Option<Slot>, VaultError> {
+        let p = self.path(name);
+        if !self.fs.exists(&p) {
+            return Ok(None);
+        }
+        let delays = self.retry_delays;
+        match retry(&mut self.fs, &delays, "проверка прошлой версии", |fs| fs.read(&p, MAX_FILE)) {
+            // Глубокая проверка: каждый текущий пароль и каждый элемент истории открываются.
+            Ok(b) => Ok(Some(Slot { hash: sha(&b), generation: check_file(&self.ring, &b, true).ok().map(|(h, _)| h.generation) })),
+            Err(VaultError::Io { kind: io::ErrorKind::NotFound, .. }) => Ok(None),
+            Err(VaultError::Io { kind: io::ErrorKind::InvalidData, .. }) => Ok(Some(Slot { hash: [0; 32], generation: None })),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `main` — уже прошедший глубокую проверку `vault.atv`.
+    fn classify_marker(&mut self, main: &[u8]) -> Result<Marker, VaultError> {
+        let p = self.path(SHIFT_TMP);
+        if !self.fs.exists(&p) {
+            return Ok(Marker::None);
+        }
+        let delays = self.retry_delays;
+        let b = match retry(&mut self.fs, &delays, "чтение vault.atv.1.tmp", |fs| fs.read(&p, MAX_FILE)) {
+            Ok(b) => b,
+            Err(VaultError::Io { kind: io::ErrorKind::InvalidData, .. }) => return Ok(Marker::Unknown),
+            Err(e) => return Err(e),
+        };
+        Ok(if b == main {
+            Marker::Valid
+        } else if is_torn_copy(&b, main) {
+            Marker::Torn
+        } else {
+            check_file(&self.ring, &b, true).map_or(Marker::Unknown, |(h, _)| Marker::Other(h.generation))
+        })
+    }
+
+    /// Содержимое файла — ровно `hash` (`None` — файла нет). Ошибка чтения — «нет».
+    fn slot_is(&mut self, name: &str, hash: Option<&Hash>) -> bool {
+        let p = self.path(name);
+        match (self.fs.exists(&p), hash) {
+            (false, None) => true,
+            (true, Some(h)) => self.fs.read(&p, MAX_FILE).is_ok_and(|b| sha(&b) == *h),
+            _ => false,
+        }
+    }
+
+    /// Перенести файл. Ошибке операции не верим на слово: если на новом месте уже нужное
+    /// содержимое, шаг выполнен.
+    fn move_file(&mut self, from: &str, to: &str, hash: &Hash) -> bool {
+        let (f, t) = (self.path(from), self.path(to));
+        let delays = self.retry_delays;
+        retry(&mut self.fs, &delays, "сдвиг истории", |fs| fs.rename_replace(&f, &t)).is_ok() || self.slot_is(to, Some(hash))
+    }
+
+    /// `.1` уже равна `vault.atv`: оставшаяся копия `.1.tmp` лишняя.
+    fn drop_marker(&mut self, notes: &mut Vec<&'static str>) -> Shift {
+        let p = self.path(SHIFT_TMP);
+        if self.fs.exists(&p) {
+            let _ = self.fs.remove(&p);
+            if self.fs.exists(&p) {
+                notes.push("лишний vault.atv.1.tmp не удалён");
+                return Shift::Partial;
+            }
         }
         Shift::Done
+    }
+
+    /// При открытии без доведения `.tmp`: завершить начатый сдвиг. Если переносов ещё не
+    /// было, маркер — лишняя копия `vault.atv`: он убирается, история не сдвигается.
+    fn settle_shift(&mut self, report: &mut OpenReport) {
+        let marker_p = self.path(SHIFT_TMP);
+        if !self.fs.exists(&marker_p) {
+            return;
+        }
+        let (main_p, delays) = (self.path(MAIN), self.retry_delays);
+        let main = retry(&mut self.fs, &delays, "сдвиг: чтение vault.atv", |fs| fs.read(&main_p, MAX_FILE));
+        let main = main.ok().filter(|b| check_file(&self.ring, b, true).is_ok());
+        let marker = main.as_ref().map(|m| self.classify_marker(m));
+        let slots = [self.read_slot(GENS[0]), self.read_slot(GENS[1]), self.read_slot(GENS[2])];
+        if let (Some(Ok(Marker::Valid | Marker::Torn)), [Ok(Some(a)), Ok(Some(b)), Ok(c)]) = (&marker, &slots) {
+            let moved = a.hash == b.hash || c.as_ref().is_some_and(|c| c.hash == b.hash);
+            if !moved && a.generation.is_some() && b.generation.is_some() {
+                report.history_pending = self.drop_marker(&mut report.notes) != Shift::Done;
+                return;
+            }
+        }
+        if main.is_none() {
+            report.notes.push("vault.atv не прошёл полную проверку: незавершённый сдвиг не тронут");
+            report.history_pending = true;
+            return;
+        }
+        let mut moved = Vec::new();
+        report.history_pending = self.shift_backups(&mut report.notes, &mut moved) != Shift::Done;
+        report.renamed_corrupt.extend(moved);
     }
 
     /// Довести отложенный проверенный `vault.atv.tmp`: только если история подготовлена
@@ -592,7 +807,13 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             let _ = self.fs.remove(&tmp);
             return Err(VaultError::Verify(p));
         }
-        report.backup_copied = self.shift_backups(&mut report.notes, &mut report.quarantined) == Shift::Done;
+        let shift = self.shift_backups(&mut report.notes, &mut report.quarantined);
+        if shift == Shift::Partial {
+            // vault.atv — источник и мерило незавершённого сдвига: не перезаписывать.
+            // Проверенный vault.atv.tmp остаётся: его доведёт повтор save() или открытие.
+            return Err(VaultError::HistoryPending(report.notes.last().copied().unwrap_or("сдвиг не завершён")));
+        }
+        report.backup_copied = shift == Shift::Done;
         // При ошибке здесь проверенный vault.atv.tmp остаётся: при запуске он будет доведён (Д18).
         retry(&mut self.fs, &delays, "замена vault.atv", |fs| fs.rename_replace(&tmp, &main))?;
         match self.write_gen_hint(generation) {
@@ -720,7 +941,8 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                 let _ = self.fs.remove(&tmp_p);
             }
         }
-        for t in ["vault.atv.1.tmp", "vault.atv.2.tmp", "vault.atv.3.tmp", "vault.gen.tmp"] {
+        // vault.atv.1.tmp здесь НЕ удаляется: это маркер незавершённого сдвига (см. ниже).
+        for t in ["vault.atv.1.rot.tmp", "vault.atv.2.rot.tmp", "vault.atv.3.rot.tmp", "vault.gen.tmp"] {
             let p = self.path(t);
             if self.fs.exists(&p) {
                 let _ = self.fs.remove(&p);
@@ -755,6 +977,14 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                         ReadOutcome::Io(e) => return Err(e),
                     }
                 }
+                // Маркер сдвига — копия последнего vault.atv: если он целый и новее найденного,
+                // восстанавливать надо из него. Сам файл остаётся на месте.
+                match self.read_file(SHIFT_TMP) {
+                    ReadOutcome::Ok(h, i) if found.as_ref().is_none_or(|(_, f, _)| h.generation > f.generation) => found = Some((SHIFT_TMP, h, i)),
+                    ReadOutcome::Io(e) => return Err(e),
+                    ReadOutcome::Missing => {}
+                    _ => any_gen_present = true,
+                }
                 match found {
                     Some((g, h, i)) => {
                         let gp = self.path(g);
@@ -784,6 +1014,9 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         self.generation = header.generation;
         self.keys = VaultKeys::derive(self.ring.key(header.epoch).ok_or(VaultError::KeyMissing(header.epoch))?, &self.vault_id);
         self.index = index;
+        if self.pending_promotion.is_none() {
+            self.settle_shift(&mut report);
+        }
 
         // 3. Подсказка vault.gen (Д13).
         let hint = self.read_gen_hint();
@@ -797,7 +1030,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
 
         // 4. Известные nonce индекса (Д16, п. 2).
         self.known_index_nonces.clear();
-        for name in [MAIN, MAIN_TMP, GENS[0], GENS[1], GENS[2]] {
+        for name in [MAIN, MAIN_TMP, SHIFT_TMP, GENS[0], GENS[1], GENS[2]] {
             if let Some(n) = self.header_nonce(name) {
                 self.known_index_nonces.push(n);
             }
@@ -1060,7 +1293,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                     #[cfg(test)]
                     let resealed = self.sabotaged(g, resealed);
                     let file = encode(&mut *self.rng, &mut self.known_index_nonces, self.vault_id, &resealed, target, &new_keys, h.generation)?;
-                    let tmp = self.path(&format!("{g}.tmp"));
+                    let tmp = self.path(&format!("{g}.rot.tmp"));
                     let dst = self.path(g);
                     retry(&mut self.fs, &delays, "ротация: запись прошлой версии", |fs| fs.write_synced(&tmp, &file))?;
                     let back = retry(&mut self.fs, &delays, "ротация: чтение прошлой версии", |fs| fs.read(&tmp, MAX_FILE))?;
@@ -1098,7 +1331,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         // Сами файлы не меняются и не удаляются.
         let mut keep = vec![target];
         let mut keep_all = false;
-        let mut quarantined: Vec<String> = self.list_dir()?.into_iter().filter(|n| is_quarantined(n)).collect();
+        let mut quarantined: Vec<String> = self.list_dir()?.into_iter().filter(|n| is_quarantined(n) || n == SHIFT_TMP).collect();
         quarantined.sort();
         for qname in quarantined {
             let qp = self.path(&qname);
@@ -1278,6 +1511,12 @@ pub(crate) mod testkit {
         }
         fn rename_replace(&mut self, from: &Path, to: &Path) -> io::Result<()> {
             let c = self.begin("rename", from)?;
+            // Правило "rename-after": операция выполнена, но вернула ошибку.
+            let name = from.file_name().unwrap().to_string_lossy().to_string();
+            let lie = self.rules.iter_mut().find(|r| r.op == "rename-after" && name.ends_with(r.name) && r.times > 0).map(|r| {
+                r.times -= 1;
+                r.code
+            });
             let mut files = self.files.borrow_mut();
             let src = files.get(from).cloned().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
             match c {
@@ -1304,6 +1543,9 @@ pub(crate) mod testkit {
             drop(files);
             if c.is_some() {
                 return Err(Self::crash_err());
+            }
+            if let Some(code) = lie {
+                return Err(io::Error::from_raw_os_error(code));
             }
             Ok(())
         }
@@ -1789,10 +2031,11 @@ mod tests {
         fs.files.borrow_mut().insert(main, old);
         let (_, rep) = reopen(&fs, &ring).unwrap();
         assert!(rep.rollback_warning);
-        // Посторонний и обрезанный .tmp удаляются, старший целый — доводится.
+        // Посторонний vault.atv.tmp удаляется; обрывок копии в .1.tmp (начало vault.atv) — тоже.
         let (fs, ring, before) = prepared();
         fs.files.borrow_mut().insert(dir().join(MAIN_TMP), vec![1, 2, 3]);
-        fs.files.borrow_mut().insert(dir().join("vault.atv.1.tmp"), vec![1]);
+        let torn = bytes_of(&fs, MAIN)[..100].to_vec();
+        put(&fs, SHIFT_TMP, torn);
         let (v, rep) = reopen(&fs, &ring).unwrap();
         assert!(!rep.promoted_tmp);
         assert_eq!(content(&v), before);
@@ -2070,7 +2313,7 @@ mod tests {
         // не трогает повреждённый файл, шаг 5 не удаляет старый ключ.
         let (fs, ring, before) = prepared();
         let (mut v, _) = reopen(&fs, &ring).unwrap();
-        v.fs.rules = vec![Rule { op: "write", name: "vault.atv.2.tmp", code: 112, times: 1, after: 0 }];
+        v.fs.rules = vec![Rule { op: "write", name: "vault.atv.2.rot.tmp", code: 112, times: 1, after: 0 }];
         assert!(v.rotate().is_err(), "шаг 4 прерван ошибкой записи");
         drop(v);
         assert_eq!(Header::parse(&bytes_of(&fs, MAIN)).unwrap().epoch, 2);
@@ -2273,12 +2516,17 @@ mod tests {
     /// Состояние с проверенным `vault.atv.tmp` новее `vault.atv` (замена не удалась).
     fn with_pending_tmp() -> (MemFs, MemKeyring, Vec<(String, String, Vec<u8>)>) {
         let (fs, ring, _) = prepared();
+        let gens = GENS.map(|g| bytes_of(&fs, g));
         let (mut v, _) = reopen(&fs, &ring).unwrap();
         v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.tmp", code: 5, times: usize::MAX, after: 0 }];
         v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
         let expect = content(&v);
         assert!(v.save().is_err());
         assert!(names(&fs).contains(&MAIN_TMP.to_string()));
+        // Состояние «сбой сразу после записи .tmp»: сдвиг истории ещё не начат.
+        for (g, b) in GENS.iter().zip(gens) {
+            put(&fs, g, b);
+        }
         (fs, ring, expect)
     }
 
@@ -2499,10 +2747,314 @@ mod tests {
         let (_, rep) = V::open_fast(disk, rs, dir(), rng()).unwrap();
         assert!(rep.promotion_pending);
         assert_eq!(bytes_of(&fs, MAIN), m0, "vault.atv не перезаписан");
-        assert!(!names(&fs).contains(&"vault.atv.1.tmp".to_string()));
+        assert_eq!(bytes_of(&fs, SHIFT_TMP), m0, "маркер незавершённого сдвига сохранён");
         let (v, rep) = reopen(&fs, &ring).unwrap();
         assert!(rep.promoted_tmp);
         assert_eq!((bytes_of(&fs, GENS[0]), bytes_of(&fs, GENS[1]), bytes_of(&fs, GENS[2])), (m0, g1, g2));
         assert_eq!(content(&v), expect);
+    }
+
+    // ---------- Ревью f0783f5: возобновляемый сдвиг истории ----------
+
+    /// M — vault.atv, A, B, C — .1–.3 до сдвига.
+    fn mabc(fs: &MemFs) -> [Vec<u8>; 4] {
+        let r = [MAIN, GENS[0], GENS[1], GENS[2]].map(|n| bytes_of(fs, n));
+        for i in 0..4 {
+            for j in 0..i {
+                assert_ne!(r[i], r[j], "исходные файлы различны");
+            }
+        }
+        r
+    }
+
+    /// .1–.3 побайтно равны ожидаемым и проходят глубокую проверку; .tmp не осталось.
+    fn assert_history(case: &str, fs: &MemFs, ring: &MemKeyring, want: [&Vec<u8>; 3]) {
+        let r = ring.saved.borrow().clone().unwrap();
+        for (g, w) in GENS.iter().zip(want) {
+            let b = bytes_of(fs, g);
+            assert!(b == *w, "{case}: {g} не то поколение");
+            assert!(check_file(&r, &b, true).is_ok(), "{case}: {g} не проходит глубокую проверку");
+        }
+        assert!(check_file(&r, &bytes_of(fs, MAIN), true).is_ok(), "{case}: vault.atv");
+        assert!(!names(fs).iter().any(|n| n.ends_with(".tmp")), "{case}: остался .tmp {:?}", names(fs));
+    }
+
+    fn open_with(fs: &MemFs, ring: &MemKeyring, rules: Vec<Rule>) -> Result<(V, OpenReport), VaultError> {
+        let disk = MemFs { files: fs.files.clone(), rules, ..Default::default() };
+        V::open_fast(disk, MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), ..Default::default() }, dir(), rng())
+    }
+
+    fn last_step_fails() -> Rule {
+        Rule { op: "rename", name: SHIFT_TMP, code: 5, times: usize::MAX, after: 0 }
+    }
+
+    /// save() с отказом на последнем шаге: состояние –, A, B с маркером M.
+    fn failed_last_step() -> (MemFs, MemKeyring, V, [Vec<u8>; 4], Vec<(String, String, Vec<u8>)>) {
+        let (fs, ring, _) = prepared();
+        let old = mabc(&fs);
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![last_step_fails()];
+        v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+        let expect = content(&v);
+        assert!(matches!(v.save(), Err(VaultError::HistoryPending(_))));
+        assert_eq!(bytes_of(&fs, MAIN), old[0], "vault.atv не перезаписан");
+        assert_eq!(bytes_of(&fs, SHIFT_TMP), old[0], "маркер — копия vault.atv");
+        assert!(!names(&fs).contains(&GENS[0].to_string()));
+        assert_eq!((bytes_of(&fs, GENS[1]), bytes_of(&fs, GENS[2])), (old[1].clone(), old[2].clone()));
+        assert!(names(&fs).contains(&MAIN_TMP.to_string()), "проверенный .tmp сохранён");
+        (fs, ring, v, old, expect)
+    }
+
+    #[test]
+    fn shift_1_last_step_refused_then_reopened() {
+        // Отказ при доведении .tmp во время открытия; отказ повторяется несколько раз.
+        let (fs, ring, expect) = with_pending_tmp();
+        let old = mabc(&fs);
+        for n in 0..4 {
+            let (_, rep) = open_with(&fs, &ring, vec![last_step_fails()]).unwrap();
+            assert!(rep.promotion_pending, "попытка {n}");
+            assert_eq!(bytes_of(&fs, MAIN), old[0]);
+            assert_eq!((bytes_of(&fs, GENS[1]), bytes_of(&fs, GENS[2])), (old[1].clone(), old[2].clone()), "попытка {n}");
+        }
+        let (v, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.promoted_tmp && !rep.history_pending);
+        assert_history("отказ до выполнения", &fs, &ring, [&old[0], &old[1], &old[2]]);
+        assert_eq!(content(&v), expect);
+    }
+
+    #[test]
+    fn shift_2_step_done_but_reported_as_error() {
+        // Каждое из трёх переименований выполнено, но вернуло ошибку (и временную, и нет).
+        for name in [SHIFT_TMP, GENS[0], GENS[1]] {
+            for code in [5, 1117] {
+                let (fs, ring, expect) = with_pending_tmp();
+                let old = mabc(&fs);
+                let (_, rep) = open_with(&fs, &ring, vec![Rule { op: "rename-after", name, code, times: 1, after: 0 }]).unwrap();
+                assert!(rep.promoted_tmp, "{name}: выполненный шаг распознан сразу");
+                assert_history(name, &fs, &ring, [&old[0], &old[1], &old[2]]);
+                assert_eq!(content(&reopen(&fs, &ring).unwrap().0), expect);
+                assert_history(name, &fs, &ring, [&old[0], &old[1], &old[2]]);
+            }
+        }
+        // Последний шаг выполнен, вернул ошибку, и проверить это тоже не удалось:
+        // доведение отложено, а повторное открытие видит .1 = vault.atv и не сдвигает снова.
+        let (fs, ring, expect) = with_pending_tmp();
+        let old = mabc(&fs);
+        let rules = vec![
+            Rule { op: "rename-after", name: SHIFT_TMP, code: 1117, times: 1, after: 0 },
+            Rule { op: "read", name: "vault.atv.1", code: 1117, times: 1, after: 1 },
+        ];
+        let (_, rep) = open_with(&fs, &ring, rules).unwrap();
+        assert!(rep.promotion_pending);
+        assert_eq!(bytes_of(&fs, GENS[0]), old[0], "шаг на диске выполнен");
+        let (v, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.promoted_tmp);
+        assert_history("выполнен, но ошибка", &fs, &ring, [&old[0], &old[1], &old[2]]);
+        assert_eq!(content(&v), expect);
+    }
+
+    #[test]
+    fn shift_3_last_step_refused_then_save_again() {
+        let (fs, ring, mut v, old, expect) = failed_last_step();
+        assert!(matches!(v.save(), Err(VaultError::HistoryPending(_))), "отказ сохраняется — и повтор ничего не теряет");
+        assert_eq!((bytes_of(&fs, GENS[1]), bytes_of(&fs, GENS[2])), (old[1].clone(), old[2].clone()));
+        v.fs.rules.clear();
+        let g = v.generation();
+        let rep = v.save().unwrap();
+        assert!(rep.backup_copied);
+        assert_eq!(v.generation(), g + 1, "одно новое поколение, как при одном успешном сохранении");
+        assert_history("повтор save()", &fs, &ring, [&old[0], &old[1], &old[2]]);
+        let (v2, rep) = reopen(&fs, &ring).unwrap();
+        assert_eq!((content(&v2), rep.generation, rep.rollback_warning), (expect, g + 1, false));
+    }
+
+    #[test]
+    fn shift_4_last_step_refused_then_process_restarts() {
+        let (fs, ring, v, old, expect) = failed_last_step();
+        drop(v);
+        let (v2, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.promoted_tmp && !rep.promotion_pending && !rep.history_pending);
+        assert_history("перезапуск", &fs, &ring, [&old[0], &old[1], &old[2]]);
+        assert_eq!(content(&v2), expect);
+        // То же, но vault.atv.tmp не сохранился: сдвиг завершается, следующее сохранение
+        // видит .1 = vault.atv и не сдвигает второй раз.
+        let (fs, ring, v, old, _) = failed_last_step();
+        drop(v);
+        fs.files.borrow_mut().remove(&dir().join(MAIN_TMP));
+        let (mut v2, rep) = reopen(&fs, &ring).unwrap();
+        assert!(!rep.promoted_tmp && !rep.history_pending);
+        assert_history("перезапуск без .tmp", &fs, &ring, [&old[0], &old[1], &old[2]]);
+        v2.save().unwrap();
+        assert_history("и сохранение", &fs, &ring, [&old[0], &old[1], &old[2]]);
+    }
+
+    #[test]
+    fn shift_5_damaged_or_substituted_marker_is_not_accepted() {
+        let (_, _, _, other, _) = failed_last_step(); // файл другого хранилища
+        type Make = Box<dyn Fn(&[Vec<u8>; 4]) -> Vec<u8>>;
+        let kinds: Vec<(&str, Make)> = vec![
+            (
+                "испорчен байт",
+                Box::new(|o| {
+                    let mut b = o[0].clone();
+                    b[70] ^= 1;
+                    b
+                }),
+            ),
+            (
+                "испорчен тег",
+                Box::new(|o| {
+                    let mut b = o[0].clone();
+                    *b.last_mut().unwrap() ^= 1;
+                    b
+                }),
+            ),
+            (
+                "лишние байты",
+                Box::new(|o| {
+                    let mut b = o[0].clone();
+                    b.push(7);
+                    b
+                }),
+            ),
+            ("подменён прежним .3", Box::new(|o| o[3].clone())),
+            ("подменён файлом другого хранилища", Box::new(move |_| other[0].clone())),
+        ];
+        for (kind, make) in &kinds {
+            // а) сдвиг остановлен на последнем шаге; б) сдвиг ещё не начат.
+            for started in [true, false] {
+                let case = format!("{kind}, сдвиг начат: {started}");
+                let (fs, ring, old) = if started {
+                    let (fs, ring, _, old, _) = failed_last_step();
+                    (fs, ring, old)
+                } else {
+                    let (fs, ring, _) = with_pending_tmp();
+                    let old = mabc(&fs);
+                    (fs, ring, old)
+                };
+                put(&fs, SHIFT_TMP, make(&old));
+                let snap = fs.snapshot();
+                let (mut v, rep) = reopen(&fs, &ring).unwrap();
+                println!("{case}: {:?}", rep.notes);
+                assert!(rep.promotion_pending && !rep.promoted_tmp, "{case}");
+                assert_eq!(v.save().unwrap_err(), VaultError::PromotionPending, "{case}");
+                assert!(*fs.files.borrow() == *snap.borrow(), "{case}: диск изменён");
+                drop(v);
+                // Без vault.atv.tmp — то же: данные читаются, запись отказывает, .1–.3 целы.
+                fs.files.borrow_mut().remove(&dir().join(MAIN_TMP));
+                let snap = fs.snapshot();
+                let (mut v, rep) = reopen(&fs, &ring).unwrap();
+                assert!(rep.history_pending && !rep.notes.is_empty(), "{case}");
+                assert!(*fs.files.borrow() == *snap.borrow(), "{case}: диск изменён открытием");
+                assert!(matches!(v.save(), Err(VaultError::HistoryPending(_))), "{case}");
+                for n in [MAIN, SHIFT_TMP, GENS[0], GENS[1], GENS[2]] {
+                    let p = dir().join(n);
+                    assert!(fs.files.borrow().get(&p) == snap.borrow().get(&p), "{case}: {n} изменён");
+                }
+                // Владелец убрал непонятный файл — сдвиг завершается без потерь.
+                drop(v);
+                fs.files.borrow_mut().remove(&dir().join(SHIFT_TMP));
+                reopen(&fs, &ring).unwrap();
+                assert_history(&case, &fs, &ring, [&old[0], &old[1], &old[2]]);
+            }
+        }
+        // Обрывок копирования (начало vault.atv, хвост пуст или из нулей) своих данных не
+        // содержит: не принимается за готовую копию, копия делается заново.
+        for zeros in [false, true] {
+            let (fs, ring, _, old, expect) = failed_last_step();
+            let mut b = old[0][..old[0].len() / 2].to_vec();
+            if zeros {
+                b.resize(old[0].len(), 0);
+            }
+            put(&fs, SHIFT_TMP, b);
+            let (v, rep) = reopen(&fs, &ring).unwrap();
+            assert!(rep.promoted_tmp);
+            assert_history("обрывок", &fs, &ring, [&old[0], &old[1], &old[2]]);
+            assert_eq!(content(&v), expect);
+        }
+    }
+
+    #[test]
+    fn shift_6_history_survives_any_two_crashes() {
+        // Сбой на каждой операции save(), затем сбой на каждой операции восстановления,
+        // затем чистое открытие. История — побайтно до сдвига или после одного сдвига.
+        let (mut total, mut max_first) = (0, 0);
+        for m1 in [Crash::Before, Crash::After, Crash::TornBoth] {
+            for m2 in [Crash::Before, Crash::After, Crash::TornBoth] {
+                for n1 in 0.. {
+                    let (fs, ring, _) = prepared();
+                    let old = mabc(&fs);
+                    let (mut v, _) = reopen(&fs, &ring).unwrap();
+                    v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+                    v.fs.crash_at = Some((v.fs.ops + n1, m1));
+                    let _ = v.save();
+                    if !v.fs.crashed {
+                        max_first = max_first.max(n1);
+                        break;
+                    }
+                    drop(v);
+                    let after_first = fs.snapshot();
+                    for n2 in 0.. {
+                        let disk = MemFs { files: Rc::new(RefCell::new(after_first.borrow().clone())), ..Default::default() };
+                        let second = MemFs { files: disk.files.clone(), crash_at: Some((n2, m2)), ..Default::default() };
+                        let rs = MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), ..Default::default() };
+                        let clean = V::open_fast(second, rs, dir(), rng()).is_ok_and(|(v, _)| !v.fs.crashed);
+                        let case = format!("{m1:?} {n1} / {m2:?} {n2}");
+                        let (_, rep) = reopen(&disk, &ring).unwrap_or_else(|e| panic!("{case}: {e}"));
+                        assert!(!rep.promotion_pending && !rep.history_pending, "{case}: {:?}", rep.notes);
+                        if bytes_of(&disk, MAIN) == old[0] && bytes_of(&disk, GENS[0]) == old[1] {
+                            assert_history(&case, &disk, &ring, [&old[1], &old[2], &old[3]]);
+                        } else {
+                            assert_history(&case, &disk, &ring, [&old[0], &old[1], &old[2]]);
+                        }
+                        total += 1;
+                        if clean {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        println!("двойные сбои: {total} сочетаний, точек первого сбоя {max_first}");
+        assert!(total > 500);
+    }
+
+    #[test]
+    fn shift_marker_is_used_when_main_is_damaged() {
+        // Сдвиг остановлен на последнем шаге, .tmp нет, vault.atv повредился. Самая новая
+        // целая копия — маркер: восстановление берёт её, а не более старую .2.
+        let (fs, ring, v, old, _) = failed_last_step();
+        drop(v);
+        fs.files.borrow_mut().remove(&dir().join(MAIN_TMP));
+        fs.files.borrow_mut().get_mut(&dir().join(MAIN)).unwrap()[70] ^= 1;
+        let (_, rep) = reopen(&fs, &ring).unwrap();
+        assert_eq!(rep.recovered_from, Some(SHIFT_TMP));
+        assert_eq!(bytes_of(&fs, MAIN), old[0]);
+        assert_history("vault.atv повреждён", &fs, &ring, [&old[0], &old[1], &old[2]]);
+        // То же, но .tmp есть: он доведён, маркер занимает своё место в .1 при записи.
+        let (fs, ring, v, old, expect) = failed_last_step();
+        drop(v);
+        fs.files.borrow_mut().get_mut(&dir().join(MAIN)).unwrap()[70] ^= 1;
+        let (mut v2, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.promoted_tmp && !rep.history_pending, "{:?}", rep.notes);
+        assert_eq!(content(&v2), expect);
+        let n = bytes_of(&fs, MAIN);
+        v2.save().unwrap();
+        assert_history("vault.atv повреждён, .tmp есть", &fs, &ring, [&n, &old[0], &old[1]]);
+    }
+
+    #[test]
+    fn unknown_marker_keeps_all_keys_in_rotation() {
+        // Текущий файл уже на новой эпохе, осталось удалить старый ключ, но появился
+        // непонятный .1.tmp: его эпоха неизвестна, ключи остаются.
+        let (fs, ring, _) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.ring_store.fail_store_at = Some(*ring.stores.borrow() + 1);
+        assert!(v.rotate().is_err());
+        drop(v);
+        put(&fs, SHIFT_TMP, vec![9; 200]);
+        reopen(&fs, &ring).unwrap();
+        assert_eq!(epochs(&ring).0, vec![1, 2]);
+        assert_eq!(bytes_of(&fs, SHIFT_TMP), vec![9; 200]);
     }
 }
