@@ -288,7 +288,7 @@ mod imp {
         let done = std::cell::RefCell::new(Some(done));
         let handler = GetNonDefaultPermissionSettingsCompletedHandler::create(Box::new(move |res, list| {
             let mut out = Vec::new();
-            if let (Ok(()), Some(list)) = (res.ok(), list) {
+            if let (true, Some(list)) = (res.is_ok(), list) {
                 unsafe {
                     let mut n = 0u32;
                     let _ = list.Count(&mut n);
