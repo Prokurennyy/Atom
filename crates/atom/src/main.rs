@@ -1231,7 +1231,8 @@ impl App {
         self.shared.downloads.lock().map(|d| d.iter().filter(|i| matches!(i.state, "progress" | "check")).map(|i| i.tab).collect()).unwrap_or_default()
     }
 
-    /// Все байты пришли, но движок 3 с не завершает загрузку: SmartScreen держит файл
+    /// Все байты пришли, но движок 6 с не завершает загрузку (обычная проверка антивирусом
+    /// заканчивается раньше, окно зря не всплывает): SmartScreen держит файл
     /// и ждёт решения человека. Показываем окно загрузок движка с его предупреждением.
     fn check_held_downloads(&mut self) {
         let now = Instant::now();
@@ -1243,7 +1244,7 @@ impl App {
             }
         }
         let due: Vec<u64> =
-            self.download_held.iter().filter(|(_, t)| t.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3))).map(|(id, _)| *id).collect();
+            self.download_held.iter().filter(|(_, t)| t.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(6))).map(|(id, _)| *id).collect();
         for id in due {
             self.download_held.insert(id, None);
             if let Ok(mut d) = self.shared.downloads.lock() {
