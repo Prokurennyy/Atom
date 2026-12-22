@@ -1,6 +1,7 @@
 //! Автообновление: сравнение версий и выбор релиза на GitHub.
 //! Скачиванием и установкой занимается сам Atom (`crates/atom/src/updater.rs`).
 
+use minisign_verify::{PublicKey, Signature};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -9,6 +10,32 @@ use std::cmp::Ordering;
 pub const RELEASES_API: &str = "https://api.github.com/repos/Prokurennyy/Atom/releases?per_page=10";
 /// Скачиваем только отсюда — из релизов нашего репозитория.
 pub const DOWNLOAD_PREFIX: &str = "https://github.com/Prokurennyy/Atom/releases/download/";
+/// Открытый ключ подписи обновлений: строка base64 из файла `atom.pub` (minisign, Ed25519).
+/// Закрытый ключ есть только у владельца проекта и в секретах GitHub Actions, в репозитории его нет.
+/// Пустая строка — ключ ещё не задан: такая сборка не ставит обновления сама (только сообщает о них).
+pub const UPDATE_PUBLIC_KEY: &str = "";
+
+/// Доверенный комментарий подписи. Он подписан вместе с файлом, поэтому подпись
+/// одного установщика нельзя выдать за подпись другого (например, старой версии).
+pub fn signed_comment(asset_name: &str) -> String {
+    format!("atom-update file:{asset_name}")
+}
+
+/// Проверяет подпись установщика до его запуска. `Err` — ставить нельзя.
+pub fn verify_signature(data: &[u8], signature: &str, asset_name: &str, public_key: &str) -> Result<(), String> {
+    let public_key = public_key.trim();
+    if public_key.is_empty() {
+        return Err("в этой сборке нет ключа подписи".into());
+    }
+    let key = PublicKey::from_base64(public_key).map_err(|_| "испорченный открытый ключ".to_string())?;
+    let sig = Signature::decode(signature).map_err(|_| "испорченная подпись".to_string())?;
+    key.verify(data, &sig, false).map_err(|_| "подпись не совпала".to_string())?;
+    if sig.trusted_comment() != signed_comment(asset_name) {
+        return Err("подпись от другого файла".into());
+    }
+    Ok(())
+}
+
 /// Проверяем не чаще раза в сутки.
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
@@ -120,6 +147,8 @@ pub struct Update {
     pub page: String,
     /// Установщик `Atom-Setup-….exe`.
     pub installer: Option<Asset>,
+    /// Его подпись `Atom-Setup-….exe.minisig`. Без неё установщик не ставится.
+    pub signature: Option<Asset>,
 }
 
 /// Выбирает самый новый релиз, который новее `current`.
@@ -133,14 +162,11 @@ pub fn pick_update(releases_json: &str, current: &str) -> Option<Update> {
         .filter_map(|r| Version::parse(&r.tag_name).map(|v| (v, r)))
         .filter(|(v, _)| *v > current && (current.is_prerelease() || !v.is_prerelease()))
         .max_by(|(a, _), (b, _)| a.cmp(b))
-        .map(|(_, r)| Update {
-            version: r.tag_name.trim_start_matches(['v', 'V']).to_string(),
-            page: r.html_url,
-            installer: r
-                .assets
-                .into_iter()
-                .find(|a| a.name.starts_with("Atom-Setup-") && a.name.ends_with(".exe"))
-                .filter(|a| a.browser_download_url.starts_with(DOWNLOAD_PREFIX)),
+        .map(|(_, r)| {
+            let ours = |a: &&Asset| a.browser_download_url.starts_with(DOWNLOAD_PREFIX);
+            let installer = r.assets.iter().find(|a| a.name.starts_with("Atom-Setup-") && a.name.ends_with(".exe")).filter(ours).cloned();
+            let signature = installer.as_ref().and_then(|i| r.assets.iter().find(|a| a.name == format!("{}.minisig", i.name)).filter(ours).cloned());
+            Update { version: r.tag_name.trim_start_matches(['v', 'V']).to_string(), page: r.html_url, installer, signature }
         })
 }
 
@@ -251,5 +277,53 @@ mod tests {
         assert!(is_due(0, 1_700_000_000));
         assert!(!is_due(1_700_000_000, 1_700_000_000 + 3600));
         assert!(is_due(1_700_000_000, 1_700_000_000 + CHECK_INTERVAL_SECS));
+    }
+
+    fn keypair() -> (minisign::KeyPair, String) {
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let b64 = kp.pk.to_base64();
+        (kp, b64)
+    }
+
+    fn sign(kp: &minisign::KeyPair, data: &[u8], comment: &str) -> String {
+        minisign::sign(Some(&kp.pk), &kp.sk, std::io::Cursor::new(data), Some(comment), None).unwrap().into_string()
+    }
+
+    #[test]
+    fn signature_accepts_only_the_right_file_and_key() {
+        let (kp, pk) = keypair();
+        let data = b"installer bytes";
+        let name = "Atom-Setup-0.1.0-alpha.13.exe";
+        let sig = sign(&kp, data, &signed_comment(name));
+        assert_eq!(verify_signature(data, &sig, name, &pk), Ok(()));
+        // подменённый файл
+        assert!(verify_signature(b"evil bytes", &sig, name, &pk).is_err());
+        // подпись старого установщика под новым именем
+        assert_eq!(verify_signature(data, &sig, "Atom-Setup-0.1.0-alpha.14.exe", &pk), Err("подпись от другого файла".into()));
+        // чужой ключ
+        let (other, _) = keypair();
+        assert!(verify_signature(data, &sign(&other, data, &signed_comment(name)), name, &pk).is_err());
+        // ключ не задан, мусор вместо подписи
+        assert!(verify_signature(data, &sig, name, "").is_err());
+        assert!(verify_signature(data, "мусор", name, &pk).is_err());
+        // подделанный доверенный комментарий
+        let forged = sig.replace("atom-update file:", "atom-update file:x");
+        assert!(verify_signature(data, &forged, name, &pk).is_err());
+    }
+
+    #[test]
+    fn picks_signature_asset() {
+        let json = r#"[{"tag_name":"v0.1.0-alpha.13","draft":false,"html_url":"https://github.com/Prokurennyy/Atom/releases/tag/v0.1.0-alpha.13","assets":[
+          {"name":"Atom-Setup-0.1.0-alpha.13.exe","browser_download_url":"https://github.com/Prokurennyy/Atom/releases/download/v0.1.0-alpha.13/Atom-Setup-0.1.0-alpha.13.exe"},
+          {"name":"Atom-Setup-0.1.0-alpha.13.exe.minisig","browser_download_url":"https://github.com/Prokurennyy/Atom/releases/download/v0.1.0-alpha.13/Atom-Setup-0.1.0-alpha.13.exe.minisig"}]},
+          {"tag_name":"v0.1.0-alpha.12","assets":[{"name":"Atom-Setup-0.1.0-alpha.12.exe","browser_download_url":"https://github.com/Prokurennyy/Atom/releases/download/v0.1.0-alpha.12/Atom-Setup-0.1.0-alpha.12.exe"}]}]"#;
+        let u = pick_update(json, "0.1.0-alpha.12").unwrap();
+        assert_eq!(u.signature.unwrap().name, "Atom-Setup-0.1.0-alpha.13.exe.minisig");
+        let json = json
+            .replace("download/v0.1.0-alpha.13/Atom-Setup-0.1.0-alpha.13.exe.minisig", "../../evil/x.minisig")
+            .replace("https://github.com/Prokurennyy/Atom/releases/../../evil", "https://evil.example");
+        let u = pick_update(&json, "0.1.0-alpha.12").unwrap();
+        assert!(u.installer.is_some());
+        assert!(u.signature.is_none(), "подпись с чужого адреса не берём");
     }
 }

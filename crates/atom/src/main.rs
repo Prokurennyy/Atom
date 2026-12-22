@@ -783,8 +783,8 @@ impl App {
             "dl_confirm" if from == Source::Popup && matches!(self.popup, Some((PopupKind::Confirm, _))) => self.on_confirm(arg == "save"),
             "check_update" => self.check_updates(true),
             "update" => {
-                if let Some(updater::Found::Ready { installer, .. }) = &self.update {
-                    if updater::install(installer).is_ok() {
+                if let Some(updater::Found::Ready { installer, signature, .. }) = &self.update {
+                    if updater::install(installer, signature).is_ok() {
                         Launch::mark_ok(&launch_path());
                         self.save_session();
                         // Закрываемся, установщик заменит файлы и запустит Atom снова.

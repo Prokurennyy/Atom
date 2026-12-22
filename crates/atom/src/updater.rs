@@ -18,8 +18,9 @@ const START_DELAY: Duration = Duration::from_secs(8);
 
 /// Итог проверки.
 pub enum Found {
-    /// Установщик скачан и проверен — можно ставить.
-    Ready { version: String, installer: PathBuf },
+    /// Установщик скачан, контрольная сумма и подпись проверены — можно ставить.
+    /// Подпись хранится, чтобы проверить файл ещё раз прямо перед запуском.
+    Ready { version: String, installer: PathBuf, signature: String },
     /// Есть новая версия, но это portable-сборка: открыть страницу релиза.
     Available { version: String, page: String },
 }
@@ -45,14 +46,24 @@ pub fn now() -> u64 {
 fn check() -> Result<Option<Found>, String> {
     let json = curl(&["-H", "Accept: application/vnd.github+json", update::RELEASES_API])?;
     let json = String::from_utf8(json).map_err(|e| e.to_string())?;
-    let Some(Update { version, page, installer }) = update::pick_update(&json, VERSION) else {
+    let Some(Update { version, page, installer, signature }) = update::pick_update(&json, VERSION) else {
         return Ok(None);
     };
 
-    // Portable-сборка (без установщика рядом) — только сообщаем о новой версии.
-    let Some(asset) = installer.filter(|_| is_installed()) else {
+    // Portable-сборка (без установщика рядом) и сборка без ключа подписи — только
+    // сообщаем о новой версии: поставить её сами мы не можем или не можем проверить.
+    let Some(asset) = installer.filter(|_| is_installed() && !update::UPDATE_PUBLIC_KEY.is_empty()) else {
         return Ok(Some(Found::Available { version, page }));
     };
+    // Без подписи установщик не скачиваем и не ставим (аудит S2).
+    let Some(sig_asset) = signature else {
+        return Err("у обновления нет подписи".into());
+    };
+    let sig = curl(&[&sig_asset.browser_download_url])?;
+    let sig = String::from_utf8(sig).map_err(|_| "испорченная подпись".to_string())?;
+    if sig.len() > 4096 {
+        return Err("испорченная подпись".into());
+    }
 
     let path = std::env::temp_dir().join(&asset.name);
     let tmp = path.with_extension("download");
@@ -62,12 +73,20 @@ fn check() -> Result<Option<Found>, String> {
         let _ = std::fs::remove_file(&tmp);
         return Err("контрольная сумма не совпала".into());
     }
+    if let Err(e) = update::verify_signature(&data, &sig, &asset.name, update::UPDATE_PUBLIC_KEY) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    Ok(Some(Found::Ready { version, installer: path }))
+    Ok(Some(Found::Ready { version, installer: path, signature: sig }))
 }
 
 /// Тихо ставит скачанное обновление. Установщик сам закроет Atom и запустит его снова.
-pub fn install(installer: &PathBuf) -> std::io::Result<()> {
+/// Подпись проверяется ещё раз прямо перед запуском: файл во временной папке могли подменить.
+pub fn install(installer: &PathBuf, signature: &str) -> std::io::Result<()> {
+    let name = installer.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let data = std::fs::read(installer)?;
+    update::verify_signature(&data, signature, &name, update::UPDATE_PUBLIC_KEY).map_err(std::io::Error::other)?;
     let mut args = vec!["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=1"];
     if is_all_users() {
         args.push("/ALLUSERS"); // Atom стоит в Program Files — Windows спросит разрешение

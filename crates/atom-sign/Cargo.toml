@@ -1,0 +1,10 @@
+[package]
+name = "atom-sign"
+description = "Подпись установщиков Atom (minisign, Ed25519) при выпуске в GitHub Actions"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+atom-core = { path = "../atom-core" }
+minisign = "0.7"

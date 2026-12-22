@@ -328,15 +328,10 @@ mod tests {
     #[test]
     fn engine_protection_never_disabled() {
         let mut s = Settings::default();
-        let variants: [&dyn Fn(&mut Settings); 4] = [
-            &|_| {},
-            &|s| s.shared_processes = true,
-            &|s| s.dark_sites = "all".into(),
-            &|s| {
-                s.no_autoplay = false;
-                s.reduce_motion = true;
-            },
-        ];
+        let variants: [&dyn Fn(&mut Settings); 4] = [&|_| {}, &|s| s.shared_processes = true, &|s| s.dark_sites = "all".into(), &|s| {
+            s.no_autoplay = false;
+            s.reduce_motion = true;
+        }];
         for v in variants {
             v(&mut s);
             let a = s.browser_args();

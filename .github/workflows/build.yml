@@ -82,6 +82,21 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DAppVersion=$v" "/DNumVersion=$num" installer/atom.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem dist
+      # Подпись обновлений (аудит S2). Только при выпуске: без секрета или с ключом,
+      # который не совпадает с вшитым в Atom, релиз не выйдет. Процедура — docs/RELEASE-SIGNING.md.
+      - name: Подпись установщика
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.version != ''
+        shell: pwsh
+        env:
+          ATOM_SIGN_KEY: ${{ secrets.ATOM_SIGN_KEY }}
+          ATOM_SIGN_PASSWORD: ${{ secrets.ATOM_SIGN_PASSWORD }}
+        run: |
+          $files = Get-ChildItem dist -Filter 'Atom-*.exe' | ForEach-Object { $_.FullName }
+          if (-not $files) { Write-Host '::error::Нет файлов Atom для подписи'; exit 1 }
+          .\target\release\atom-sign.exe sign @files
+          if ($LASTEXITCODE -ne 0) { Write-Host '::error::Подпись не выполнена — релиз не публикуется'; exit 1 }
+          .\target\release\atom-sign.exe verify @files
+          if ($LASTEXITCODE -ne 0) { Write-Host '::error::Подпись не проходит проверку ключом Atom — релиз не публикуется'; exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: atom-windows-x64
