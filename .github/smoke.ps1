@@ -469,6 +469,31 @@ public static class PwIn {
         $ok = ($a -match "ulen=$($user.Length)\b") -and ($a -match "plen=$($pass.Length)\b")
         return $ok
       }
+      # Окно движка «Save your password?» не видно через UI Automation (проверено: видны только
+      # кнопки панели Atom). Ищем его синюю кнопку «Save» на снимке экрана: в интерфейсе Atom и
+      # на тестовой странице синего нет. Возвращает центр кнопки в пикселях экрана или $null.
+      function Find-SaveButton($secs) {
+        $deadline = (Get-Date).AddSeconds($secs)
+        while ((Get-Date) -lt $deadline) {
+          $bnd = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object Drawing.Bitmap $bnd.Width, $bnd.Height
+          [Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+          $n = 0; $sx = 0; $sy = 0
+          for ($y = 0; $y -lt [int]($bnd.Height * 0.8); $y += 2) {
+            for ($x = [int]($bnd.Width * 0.4); $x -lt $bnd.Width; $x += 2) {
+              $c = $bmp.GetPixel($x, $y)
+              if ($c.B -gt 170 -and $c.R -lt 80 -and $c.G -gt 60 -and $c.G -lt 140) { $n++; $sx += $x; $sy += $y }
+            }
+          }
+          $bmp.Dispose()
+          if ($n -gt 150) { return @([int]($sx / $n), [int]($sy / $n), $n) }
+          Start-Sleep -Milliseconds 700
+        }
+        return $null
+      }
+      function Click-Screen($x, $y) {
+        [PwIn]::SetCursorPos($x, $y); [PwIn]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [PwIn]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+      }
       $ld = { (Get-ChildItem -Recurse -ErrorAction SilentlyContinue -Path $prof -Filter 'Login Data' | Select-Object -First 1).FullName }
       function Db() { $f = & $ld; if ($f) { python .github/pwdb.py $f $user } else { 'pwdb: no database' } }
 
@@ -476,8 +501,12 @@ public static class PwIn {
       $p = Open 'pwtest' $A
       $sent = Login $p $user $pass
       Shot 'phase1-after-submit'
-      $uia = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github/uia-button.ps1 -Mode click -Seconds 12
-      $uia | ForEach-Object { Write-Host "[pw0b] фаза 1 $_" }
+      $save = Find-SaveButton 12
+      if ($save) {
+        Write-Host "[pw0b] фаза 1: окно сохранения найдено, кнопка в ($($save[0]), $($save[1])), точек $($save[2])"
+        Click-Screen $save[0] $save[1]; Start-Sleep 2
+        Shot 'phase1-after-save'
+      } else { Write-Host "[pw0b] фаза 1: окно сохранения не найдено" }
       Start-Sleep 3; Close $p
       $db1 = @(Db); $db1 | ForEach-Object { Write-Host "[pw0b] фаза 1 $_" }
       $res['1. Сохранить старый пароль'] = $sent -and ($db1 -match 'entries 1') -and ($db1 -match '127.0.0.1:8123.*login-match=True')
@@ -497,9 +526,8 @@ public static class PwIn {
       # Фаза 4: при выключенном автосохранении новый пароль (сайт B) не сохраняется.
       $p = Open 'pwtest,autosave-off' $B
       $sent = Login $p 'other-user' 'OtherPassB2026y'
-      $uia = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github/uia-button.ps1 -Mode find -Seconds 8
-      $found4 = ($LASTEXITCODE -eq 0)
-      $uia | ForEach-Object { Write-Host "[pw0b] фаза 4 $_" }
+      $found4 = [bool](Find-SaveButton 8)
+      Write-Host "[pw0b] фаза 4: окно сохранения появилось: $found4"
       Shot 'phase4-after-submit'
       Close $p
       $db4 = @(Db); $db4 | ForEach-Object { Write-Host "[pw0b] фаза 4 $_" }
@@ -511,9 +539,8 @@ public static class PwIn {
       Close $p
       $p = Open 'pwtest' $B
       $sent = Login $p 'other-user' 'OtherPassB2026y'
-      $uia = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github/uia-button.ps1 -Mode find -Seconds 12
-      $prompt5 = ($LASTEXITCODE -eq 0)
-      $uia | ForEach-Object { Write-Host "[pw0b] фаза 5 $_" }
+      $prompt5 = [bool](Find-SaveButton 12)
+      Write-Host "[pw0b] фаза 5: окно сохранения появилось: $prompt5"
       Shot 'phase5-prompt'
       Close $p
       $res['5. Откат: подставляется, окно сохранения вернулось'] = $fill5 -and $sent -and $prompt5
