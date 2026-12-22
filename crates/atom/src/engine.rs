@@ -385,6 +385,16 @@ mod imp {
         }
     }
 
+    /// Окно загрузок движка. Нужно, когда SmartScreen задержал файл: решение
+    /// «Сохранить» или «Удалить» по его предупреждению есть только там.
+    pub fn open_download_dialog(view: &WebView) {
+        if let Ok(w) = view.webview().cast::<ICoreWebView2_9>() {
+            unsafe {
+                let _ = w.OpenDefaultDownloadDialog();
+            }
+        }
+    }
+
     /// Отказ: файл не сохраняется.
     pub fn cancel_download(ask: DownloadAsk) {
         unsafe {
@@ -680,6 +690,7 @@ mod imp {
         done()
     }
     pub fn cancel_download(_: DownloadAsk) {}
+    pub fn open_download_dialog(_: &WebView) {}
     pub fn finish_download(_: DownloadAsk, _: &Path, _: impl Fn(DownloadEvent) + 'static) -> Option<DownloadHandle> {
         None
     }

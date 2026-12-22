@@ -35,10 +35,10 @@
   const send = (cmd, arg = '') => window.ipc.postMessage(TOKEN + '|' + cmd + '|' + arg);
   const LANG = ('__ATOM_LANG__' || navigator.language || 'en').slice(0, 2);
   const L = ({
-    ru: { h: 'Загрузки', empty: 'Загрузок пока нет', open: 'Открыть', folder: 'Показать в папке', progress: 'Загружается…', failed: 'Не удалось загрузить' },
-    uk: { h: 'Завантаження', empty: 'Завантажень поки немає', open: 'Відкрити', folder: 'Показати в теці', progress: 'Завантажується…', failed: 'Не вдалося завантажити' },
-    en: { h: 'Downloads', empty: 'No downloads yet', open: 'Open', folder: 'Show in folder', progress: 'Downloading…', failed: 'Download failed' }
-  })[LANG] || { h: 'Downloads', empty: 'No downloads yet', open: 'Open', folder: 'Show in folder', progress: 'Downloading…', failed: 'Download failed' };
+    ru: { check: 'Проверка SmartScreen: решение в окне загрузок', h: 'Загрузки', empty: 'Загрузок пока нет', open: 'Открыть', folder: 'Показать в папке', progress: 'Загружается…', failed: 'Не удалось загрузить' },
+    uk: { check: 'Перевірка SmartScreen: рішення у вікні завантажень', h: 'Завантаження', empty: 'Завантажень поки немає', open: 'Відкрити', folder: 'Показати в теці', progress: 'Завантажується…', failed: 'Не вдалося завантажити' },
+    en: { check: 'SmartScreen check: decide in the downloads window', h: 'Downloads', empty: 'No downloads yet', open: 'Open', folder: 'Show in folder', progress: 'Downloading…', failed: 'Download failed' }
+  })[LANG] || { check: 'SmartScreen check: decide in the downloads window', h: 'Downloads', empty: 'No downloads yet', open: 'Open', folder: 'Show in folder', progress: 'Downloading…', failed: 'Download failed' };
   const locale = { ru: 'ru-RU', uk: 'uk-UA' }[LANG] || 'en-US';
   document.title = L.h + ' — Atom';
   document.getElementById('h').textContent = L.h;
@@ -55,7 +55,7 @@
       const name = document.createElement('div'); name.className = 'name'; name.textContent = d.name;
       const meta = document.createElement('div'); meta.className = 'meta';
       const when = new Date(d.time * 1000).toLocaleString(locale, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-      meta.textContent = d.state === 'progress' ? L.progress : d.state === 'failed' ? L.failed : [host(d.url), when].filter(Boolean).join(' · ');
+      meta.textContent = d.state === 'progress' ? L.progress : d.state === 'check' ? L.check : d.state === 'failed' ? L.failed : [host(d.url), when].filter(Boolean).join(' · ');
       info.append(name, meta);
       it.append(ext, info);
       if (d.state === 'done') {

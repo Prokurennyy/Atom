@@ -50,7 +50,7 @@ pub struct Download {
     pub url: String,
     pub path: String,
     pub name: String,
-    /// `progress`, `done` или `failed`.
+    /// `progress`, `check` (SmartScreen ждёт решения в окне движка), `done` или `failed`.
     pub state: &'static str,
     pub time: u64,
     /// Вкладка, которая начала загрузку: пока загрузка идёт, вкладка не засыпает.

@@ -219,13 +219,24 @@ try {
       $job = Start-DialogClicker 30 $clog
       $p = Start-Atom $prof 'confirm-save' @('http://127.0.0.1:8123/setup.exe')
       Watch $p 25 'guard'
+      # Снимок экрана: если SmartScreen задержал файл, видно его предупреждение в окне движка.
+      Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+      $shots = Join-Path (Get-Location) 'shots'; New-Item -ItemType Directory -Force $shots | Out-Null
+      $bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+      $bmp = New-Object Drawing.Bitmap $bounds.Width, $bounds.Height
+      [Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+      $bmp.Save((Join-Path $shots 'guard-setup.png'), [Drawing.Imaging.ImageFormat]::Png)
       $p.CloseMainWindow() | Out-Null; Start-Sleep 3; if (-not $p.HasExited) { $p.Kill() }
       Wait-Job $job -Timeout 10 | Out-Null; Remove-Job $job -Force
       $log = Get-Content -ErrorAction SilentlyContinue (Join-Path $prof 'test.log') | Where-Object { $_ -notmatch '^(nav|blocked) ' }
       $log | ForEach-Object { "[guard] log: $_" }
       Get-Content -ErrorAction SilentlyContinue $clog | ForEach-Object { "[guard] $_" }
       $s = Get-Item -ErrorAction SilentlyContinue (Join-Path $dl 'setup.exe')
-      if ($s -and $s.Length -eq 200000) { '[guard] setup.exe сохранён после «Сохранить»' } else { $fail += 'setup.exe не сохранён после подтверждения' }
+      if ($s -and $s.Length -eq 200000) { '[guard] setup.exe сохранён после «Сохранить»' }
+      elseif ($log -match '^download-held') {
+        # SmartScreen не знает файл и ждёт решения человека: Atom показал окно движка.
+        Write-Host "::notice title=guard::setup.exe задержан SmartScreen, Atom открыл окно с решением"
+      } else { $fail += 'setup.exe не сохранён после подтверждения' }
 
       foreach ($f in $fail) { Write-Host "::notice title=guard::НЕТ: $f" }
       if ($fail) { throw "[guard] $($fail -join '; ')" }
@@ -359,7 +370,9 @@ public static class Fg { [DllImport("user32.dll")] public static extern bool Set
       $allow = New-Profile 'perm-allow'
       $l = Run-Perm $allow 'perm-allow' @($page) 22
       if (-not ($l -match 'notif:granted')) { $fail += 'уведомления не разрешены' }
-      if (-not ($l -match 'geo:granted')) { $fail += 'геолокация не разрешена' }
+      # navigator.permissions.query для геолокации в WebView2 не видит решение профиля,
+      # поэтому проверяем по журналу: спросили, ответили, а в шаге 3 больше не спрашивают.
+      if (-not ($l -match '^perm-answer kind=geolocation allow=true remember=true')) { $fail += 'геолокация не разрешена' }
       # 3. Тот же профиль: окон нет, решения помнятся, список в настройках.
       $l = Run-Perm $allow 'perm-none' @($page, 'https://atom.localhost/settings') 20
       if ($l -match '^perm-ask') { $fail += 'спросил повторно, хотя решение запомнено' }

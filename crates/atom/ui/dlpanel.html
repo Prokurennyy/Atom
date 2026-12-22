@@ -43,10 +43,10 @@
   const send = (cmd, arg) => window.ipc.postMessage(TOKEN + '|' + cmd + '|' + (arg ?? ''));
   const LANG = ('__ATOM_LANG__' || 'en').slice(0, 2);
   const L = ({
-    ru: { cap: 'Загрузки', all: 'Все загрузки', of: 'из', done: 'Готово', failed: 'Не удалось', cancel: 'Отменить загрузку', folder: 'Показать в папке', units: ['Б', 'КБ', 'МБ', 'ГБ'] },
-    uk: { cap: 'Завантаження', all: 'Усі завантаження', of: 'з', done: 'Готово', failed: 'Не вдалося', cancel: 'Скасувати завантаження', folder: 'Показати в папці', units: ['Б', 'КБ', 'МБ', 'ГБ'] },
-    en: { cap: 'Downloads', all: 'All downloads', of: 'of', done: 'Done', failed: 'Failed', cancel: 'Cancel download', folder: 'Show in folder', units: ['B', 'KB', 'MB', 'GB'] }
-  })[LANG] || { cap: 'Downloads', all: 'All downloads', of: 'of', done: 'Done', failed: 'Failed', cancel: 'Cancel download', folder: 'Show in folder', units: ['B', 'KB', 'MB', 'GB'] };
+    ru: { check: 'Windows SmartScreen проверяет файл — нажмите, чтобы решить', cap: 'Загрузки', all: 'Все загрузки', of: 'из', done: 'Готово', failed: 'Не удалось', cancel: 'Отменить загрузку', folder: 'Показать в папке', units: ['Б', 'КБ', 'МБ', 'ГБ'] },
+    uk: { check: 'Windows SmartScreen перевіряє файл — натисніть, щоб вирішити', cap: 'Завантаження', all: 'Усі завантаження', of: 'з', done: 'Готово', failed: 'Не вдалося', cancel: 'Скасувати завантаження', folder: 'Показати в папці', units: ['Б', 'КБ', 'МБ', 'ГБ'] },
+    en: { check: 'Windows SmartScreen is checking the file — click to decide', cap: 'Downloads', all: 'All downloads', of: 'of', done: 'Done', failed: 'Failed', cancel: 'Cancel download', folder: 'Show in folder', units: ['B', 'KB', 'MB', 'GB'] }
+  })[LANG] || { check: 'Windows SmartScreen is checking the file — click to decide', cap: 'Downloads', all: 'All downloads', of: 'of', done: 'Done', failed: 'Failed', cancel: 'Cancel download', folder: 'Show in folder', units: ['B', 'KB', 'MB', 'GB'] };
   const size = (b) => { let i = 0; while (b >= 1024 && i < 3) { b /= 1024; i++; }
     return (i ? b.toLocaleString(LANG, { maximumFractionDigits: 1 }) : Math.round(b)) + ' ' + L.units[i]; };
   const FILE = '<svg class="f" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#f2f2f2" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>';
@@ -72,14 +72,16 @@
         }
         const sub = document.createElement('div'); sub.className = 'sub';
         const what = d.state === 'progress' ? (d.total ? size(d.got) + ' ' + L.of + ' ' + size(d.total) : size(d.got))
+                   : d.state === 'check' ? L.check
                    : d.state === 'done' ? (d.total ? size(d.total) : L.done) : L.failed;
         sub.textContent = (d.host ? d.host + ' · ' : '') + what;
         body.appendChild(sub);
         if (d.state === 'done') body.addEventListener('click', () => send('download_open', d.id));
+        if (d.state === 'check') { body.className += ' open'; body.addEventListener('click', () => send('download_review')); }
         row.appendChild(body);
         if (d.state !== 'failed') {
           const b = document.createElement('button'); b.className = 'act';
-          if (d.state === 'progress') { b.innerHTML = X; b.title = L.cancel; b.addEventListener('click', () => send('dl_cancel', d.id)); }
+          if (d.state === 'progress' || d.state === 'check') { b.innerHTML = X; b.title = L.cancel; b.addEventListener('click', () => send('dl_cancel', d.id)); }
           else { b.innerHTML = DIR; b.title = L.folder; b.addEventListener('click', () => send('download_show', d.id)); }
           b.setAttribute('aria-label', b.title);
           row.appendChild(b);

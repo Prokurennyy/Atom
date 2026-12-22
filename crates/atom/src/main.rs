@@ -240,6 +240,9 @@ struct App {
     confirming: Option<(u64, engine::DownloadAsk)>,
     /// Принятые загрузки, которые ещё идут: их можно отменить.
     download_ops: HashMap<u64, engine::DownloadHandle>,
+    /// Загрузки, у которых все байты получены, а движок их не завершает: так выглядит
+    /// задержка SmartScreen. Время, с которого ждём; `None` — окно движка уже показано.
+    download_held: HashMap<u64, Option<Instant>>,
     /// Проверочный режим: когда ответить в окне подтверждения.
     test_confirm_at: Option<Instant>,
     /// Запросы разрешений от сайтов: ждут, пока их вкладка станет активной.
@@ -385,6 +388,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         download_asks: Rc::default(),
         confirming: None,
         download_ops: HashMap::new(),
+        download_held: HashMap::new(),
         test_confirm_at: None,
         perm_asks: Rc::default(),
         asking_perm: None,
@@ -817,6 +821,7 @@ impl App {
             }
             "clear_passwords" => engine::clear(&self.bar, engine::Clear::Passwords),
             "download_open" | "download_show" => self.open_download(id_arg, cmd == "download_show"),
+            "download_review" => self.review_download(),
             "testval" if from == Source::Bar && testhooks::get().active => testhooks::log(&format!("testval={arg}")),
             // Ответ принимается только из окна разрешения, не со страниц Atom и не с сайтов.
             "perm_answer" if from == Source::Popup && matches!(self.popup, Some((PopupKind::Permission, _))) => {
@@ -1218,10 +1223,41 @@ impl App {
 
     /// Вкладки, у которых сейчас идёт загрузка.
     fn downloading_tabs(&self) -> Vec<u64> {
-        self.shared.downloads.lock().map(|d| d.iter().filter(|i| i.state == "progress").map(|i| i.tab).collect()).unwrap_or_default()
+        self.shared.downloads.lock().map(|d| d.iter().filter(|i| matches!(i.state, "progress" | "check")).map(|i| i.tab).collect()).unwrap_or_default()
+    }
+
+    /// Все байты пришли, но движок 3 с не завершает загрузку: SmartScreen держит файл
+    /// и ждёт решения человека. Показываем окно загрузок движка с его предупреждением.
+    fn check_held_downloads(&mut self) {
+        let now = Instant::now();
+        let due: Vec<u64> =
+            self.download_held.iter().filter(|(_, t)| t.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3))).map(|(id, _)| *id).collect();
+        for id in due {
+            self.download_held.insert(id, None);
+            if let Ok(mut d) = self.shared.downloads.lock() {
+                if let Some(item) = d.iter_mut().find(|i| i.id == id && i.state == "progress") {
+                    item.state = "check";
+                    testhooks::log(&format!("download-held url={}", item.url));
+                }
+            }
+            self.review_download();
+            self.push_downloads();
+            self.push_download_panel();
+        }
+    }
+
+    /// Открыть окно загрузок движка на активной вкладке.
+    fn review_download(&mut self) {
+        if self.popup.is_some() {
+            self.close_popup();
+        }
+        if let Some(v) = self.tabs.iter().find(|t| t.id == self.active).and_then(|t| t.view.as_ref()) {
+            engine::open_download_dialog(v);
+        }
     }
 
     fn tick_tabs(&mut self) {
+        self.check_held_downloads();
         let now = Instant::now();
         let s = self.shared.settings();
         let freeze_after = sleep::freeze_after(s.freeze_seconds);
@@ -2011,6 +2047,9 @@ impl App {
                 if total.is_some() {
                     item.total = total;
                 }
+                if item.total.is_some_and(|t| t > 0 && got >= t) {
+                    self.download_held.entry(id).or_insert(Some(Instant::now()));
+                }
             }
         }
         self.push_download_panel();
@@ -2018,6 +2057,7 @@ impl App {
 
     fn on_download_finished(&mut self, id: u64, ok: bool, path: Option<PathBuf>) {
         self.download_ops.remove(&id);
+        self.download_held.remove(&id);
         let mut url = String::new();
         if let Ok(mut d) = self.shared.downloads.lock() {
             if let Some(item) = d.iter_mut().find(|i| i.id == id) {
@@ -2065,7 +2105,8 @@ impl App {
     }
 
     fn push_downloads(&self) {
-        let (active, total) = self.shared.downloads.lock().map(|d| (d.iter().filter(|i| i.state == "progress").count(), d.len())).unwrap_or((0, 0));
+        let (active, total) =
+            self.shared.downloads.lock().map(|d| (d.iter().filter(|i| matches!(i.state, "progress" | "check")).count(), d.len())).unwrap_or((0, 0));
         let _ = self.bar.evaluate_script(&format!("window.atom && atom.setDownloads({active}, {total})"));
     }
 
