@@ -8,6 +8,9 @@
 //! - `memory-stress` — окно памяти открывается и закрывается 50 раз, пока открываются 10 вкладок.
 //! - `crash-at-start` — аварийное завершение через секунду после запуска (проверка безопасного режима).
 //! - `ipc-spam` — ничего не включает в Atom: страница со спамом IPC открывается адресом.
+//! - `autosave-off` — движку выключается автосохранение паролей (`IsPasswordAutosaveEnabled`)
+//!   для проверки, что ранее сохранённые пароли подставляются и без него (шаг 0b).
+//!   Настройки не меняются и не сохраняются; работает только в отдельной папке данных.
 
 use std::sync::OnceLock;
 
@@ -27,6 +30,8 @@ pub struct Hooks {
     pub perm: Option<bool>,
     /// Проверка набора в адресной строке: фокус на 6-й секунде, фоновая вкладка во время набора.
     pub typing: bool,
+    /// `autosave-off`: автосохранение паролей движка выключено на время проверки.
+    pub autosave_off: bool,
 }
 
 pub fn get() -> &'static Hooks {
@@ -46,6 +51,7 @@ pub fn get() -> &'static Hooks {
             crash_at_start: has("crash-at-start"),
             url: std::env::var("ATOM_TEST_URL").unwrap_or_else(|_| "about:blank".into()),
             typing: has("typing"),
+            autosave_off: has("autosave-off"),
             perm: if has("perm-allow") {
                 Some(true)
             } else if has("perm-deny") {

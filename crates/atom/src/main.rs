@@ -66,6 +66,12 @@ fn disabled(part: &str) -> bool {
 
 /// Высота панели: полоса вкладок (44) + адресная строка (52).
 const BAR_HEIGHT: f64 = 96.0;
+
+/// Автосохранение паролей движка: настройка человека. Проверочный режим `autosave-off`
+/// (только в отдельной папке данных) выключает его, не трогая сохранённую настройку.
+fn password_autosave(s: &Settings) -> bool {
+    s.save_passwords && !testhooks::get().autosave_off
+}
 const MEM_POLL: Duration = Duration::from_secs(5);
 const MEM_POLL_OPEN: Duration = Duration::from_secs(1);
 const MAX_CLOSED: usize = 25;
@@ -415,7 +421,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if settings.adblock && !safe_mode {
         app.ensure_filters();
     }
-    engine::configure_profile(&app.bar, settings.save_passwords, settings.autofill);
+    engine::configure_profile(&app.bar, password_autosave(&settings), settings.autofill);
+    if testhooks::get().autosave_off {
+        testhooks::log("autosave-off applied");
+    }
 
     // Вкладки: первый запуск — приветствие; иначе прошлый сеанс (все спят, грузится
     // только активная — ленивый запуск); иначе новая вкладка.
@@ -2225,7 +2234,7 @@ impl App {
                     }
                 }
             }
-            "save_passwords" | "autofill" => engine::configure_profile(&self.bar, s.save_passwords, s.autofill),
+            "save_passwords" | "autofill" => engine::configure_profile(&self.bar, password_autosave(&s), s.autofill),
             "mem_counter" => {
                 self.next_mem_poll = Instant::now();
                 if !on {
