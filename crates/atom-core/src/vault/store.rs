@@ -34,6 +34,9 @@ pub trait FsOps {
     fn rename_replace(&mut self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove(&mut self, path: &Path) -> io::Result<()>;
     fn exists(&mut self, path: &Path) -> bool;
+    /// Имена всех файлов папки (без подпапок). Ошибка — ошибка: неполный список не
+    /// выдаётся за полный.
+    fn list(&mut self, dir: &Path) -> io::Result<Vec<String>>;
 }
 
 /// Производственные файловые операции на стандартной библиотеке.
@@ -69,6 +72,24 @@ impl FsOps for StdFs {
     fn exists(&mut self, path: &Path) -> bool {
         path.exists()
     }
+    fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                // Имя не в UTF-8 — не наше; но и не пропускаем молча.
+                out.push(entry.file_name().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "имя файла не UTF-8"))?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// `vault.atv.corrupt-N` или `vault.atv.K.corrupt-N`: отложенный нечитаемый файл.
+pub fn is_quarantined(name: &str) -> bool {
+    [MAIN, GENS[0], GENS[1], GENS[2]]
+        .iter()
+        .any(|base| name.strip_prefix(base).and_then(|r| r.strip_prefix(".corrupt-")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// Кратковременные ошибки (файл занят антивирусом или индексатором): повтор (Д18).
@@ -101,6 +122,8 @@ pub struct SaveReport {
     /// `.1`–`.3` сдвинуты и текущая версия скопирована в `.1`.
     pub backup_copied: bool,
     pub gen_hint_written: bool,
+    /// Повреждённые прошлые версии, перенесённые в `*.corrupt-N` перед сдвигом истории.
+    pub quarantined: Vec<String>,
     /// Что не удалось, но не помешало сохранению (Д18: история важнее не текущих данных).
     pub notes: Vec<&'static str>,
 }
@@ -124,6 +147,8 @@ pub struct OpenReport {
     pub rotation_resumed: bool,
     /// Ротация не завершилась; останется незавершённой до следующей попытки.
     pub rotation_pending: Option<VaultError>,
+    /// Что не удалось, но не помешало открытию (например, история не сдвинута).
+    pub notes: Vec<&'static str>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -389,30 +414,75 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         Header::parse(&bytes).ok().map(|h| h.nonce)
     }
 
-    fn rename_corrupt(&mut self, name: &str, report: &mut OpenReport) {
-        for n in 1..1000 {
-            let target = format!("{name}.corrupt-{n}");
-            let tp = self.path(&target);
-            if !self.fs.exists(&tp) {
-                let from = self.path(name);
-                let delays = self.retry_delays;
-                if retry(&mut self.fs, &delays, "переименование повреждённого файла", |fs| fs.rename_replace(&from, &tp)).is_ok()
-                {
-                    report.renamed_corrupt.push(target);
-                }
-                return;
-            }
+    fn list_dir(&mut self) -> Result<Vec<String>, VaultError> {
+        let dir = self.dir.clone();
+        let delays = self.retry_delays;
+        retry(&mut self.fs, &delays, "список файлов папки", |fs| fs.list(&dir))
+    }
+
+    /// Перенести файл в новое уникальное имя `name.corrupt-N` (N — больше всех занятых) и
+    /// проверить итог: новое имя есть, старого нет. Ничего не удаляется и не перезаписывается.
+    fn quarantine(&mut self, name: &str) -> Result<String, VaultError> {
+        let prefix = format!("{name}.corrupt-");
+        let names = self.list_dir()?;
+        let max = names.iter().filter_map(|n| n.strip_prefix(&prefix)).filter_map(|n| n.parse::<u64>().ok()).max().unwrap_or(0);
+        let target = format!("{prefix}{}", max.checked_add(1).ok_or(VaultError::Limit("номер отложенного файла"))?);
+        let from = self.path(name);
+        let to = self.path(&target);
+        if self.fs.exists(&to) {
+            return Err(VaultError::Format("имя для отложенного файла занято"));
         }
+        let delays = self.retry_delays;
+        retry(&mut self.fs, &delays, "перенос повреждённого файла", |fs| fs.rename_replace(&from, &to))?;
+        if !self.fs.exists(&to) || self.fs.exists(&from) {
+            return Err(VaultError::Format("перенос в .corrupt-N не подтверждён"));
+        }
+        Ok(target)
+    }
+
+    fn rename_corrupt(&mut self, name: &str, report: &mut OpenReport) -> Result<(), VaultError> {
+        let t = self.quarantine(name)?;
+        report.renamed_corrupt.push(t);
+        Ok(())
     }
 
     /// Шаги 2–4 (Д13): `.2 → .3`, `.1 → .2`, копия `vault.atv → .1`. Сбой здесь не мешает
     /// сохранению текущих данных; он только сокращает историю.
-    fn shift_backups(&mut self, notes: &mut Vec<&'static str>) -> bool {
+    ///
+    /// Перед сдвигом каждая существующая `.1`–`.3` проходит полную проверку `check_file`
+    /// (заголовок, тег, индекс). Повреждённая или неоднозначная переносится в `*.corrupt-N`
+    /// (с проверкой переноса). Если перенос не удался или файл не прочитался, история НЕ
+    /// сдвигается вовсе: ни одно поколение не переименовывается и не перезаписывается.
+    fn shift_backups(&mut self, notes: &mut Vec<&'static str>, quarantined: &mut Vec<String>) -> bool {
         let main = self.path(MAIN);
         if !self.fs.exists(&main) {
             return false;
         }
         let delays = self.retry_delays;
+        for g in GENS {
+            let p = self.path(g);
+            if !self.fs.exists(&p) {
+                continue;
+            }
+            let damaged = match retry(&mut self.fs, &delays, "проверка прошлой версии", |fs| fs.read(&p, MAX_FILE)) {
+                Ok(bytes) => check_file(&self.ring, &bytes, false).is_err(),
+                Err(VaultError::Io { kind: io::ErrorKind::NotFound, .. }) => continue,
+                Err(VaultError::Io { kind: io::ErrorKind::InvalidData, .. }) => true,
+                Err(_) => {
+                    notes.push("прошлая версия не прочиталась: история не сдвинута, файлы не тронуты");
+                    return false;
+                }
+            };
+            if damaged {
+                match self.quarantine(g) {
+                    Ok(t) => quarantined.push(t),
+                    Err(_) => {
+                        notes.push("повреждённую прошлую версию не удалось отложить: история не сдвинута, файлы не тронуты");
+                        return false;
+                    }
+                }
+            }
+        }
         let [g1, g2, g3] = GENS.map(|g| self.path(g));
         if self.fs.exists(&g2) && retry(&mut self.fs, &delays, "сдвиг .2 → .3", |fs| fs.rename_replace(&g2, &g3)).is_err() {
             notes.push("сдвиг .2 → .3 не удался, история не сдвинута");
@@ -468,7 +538,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             let _ = self.fs.remove(&tmp);
             return Err(VaultError::Verify(p));
         }
-        report.backup_copied = self.shift_backups(&mut report.notes);
+        report.backup_copied = self.shift_backups(&mut report.notes, &mut report.quarantined);
         // При ошибке здесь проверенный vault.atv.tmp остаётся: при запуске он будет доведён (Д18).
         retry(&mut self.fs, &delays, "замена vault.atv", |fs| fs.rename_replace(&tmp, &main))?;
         match self.write_gen_hint(generation) {
@@ -566,11 +636,13 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                     _ => true,
                 };
                 if newer {
+                    // Повреждённый vault.atv не перезаписывается: сначала отложить; не вышло — ошибка.
                     if matches!(main, ReadOutcome::Corrupt) {
-                        self.rename_corrupt(MAIN, &mut report);
+                        self.rename_corrupt(MAIN, &mut report)?;
                     }
-                    let mut notes = Vec::new();
-                    self.shift_backups(&mut notes);
+                    let mut moved = Vec::new();
+                    self.shift_backups(&mut report.notes, &mut moved);
+                    report.renamed_corrupt.extend(moved);
                     retry(&mut self.fs, &delays, "доведение vault.atv.tmp", |fs| fs.rename_replace(&tmp_p, &main_p))?;
                     report.promoted_tmp = true;
                     main = ReadOutcome::Ok(th, tidx);
@@ -596,7 +668,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             other => {
                 let main_missing = matches!(other, ReadOutcome::Missing);
                 if matches!(other, ReadOutcome::Corrupt) {
-                    self.rename_corrupt(MAIN, &mut report);
+                    self.rename_corrupt(MAIN, &mut report)?;
                 }
                 let mut found = None;
                 let mut any_gen_present = false;
@@ -609,7 +681,10 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                         ReadOutcome::Missing => {}
                         ReadOutcome::Corrupt => {
                             any_gen_present = true;
-                            self.rename_corrupt(g, &mut report);
+                            // Не вышло — файл остаётся как есть; дальше он только читается.
+                            if self.rename_corrupt(g, &mut report).is_err() {
+                                report.notes.push("повреждённую прошлую версию не удалось отложить");
+                            }
                         }
                         ReadOutcome::KeyMissing(e) => return Err(VaultError::KeyMissing(e)),
                         ReadOutcome::Io(e) => return Err(e),
@@ -948,34 +1023,31 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                 Some(Err(problem)) => return Err(VaultError::RotationBlocked { file: name, problem }),
             }
         }
-        // Отложенные при восстановлении `*.corrupt-N`: их не читают и не удаляют, но ключ,
-        // которым они могли быть зашифрованы, сохраняется. Эпоха читается из заголовка;
-        // если заголовок не разбирается или id не свой — оставить ВСЕ старые ключи.
+        // Отложенные `*.corrupt-N` (ревью 57be83a, п. 2–3). Полный список — по перечислению
+        // папки, не по номерам подряд; ошибка перечисления или чтения останавливает ротацию
+        // до изменения ключей. Эпоха файла считается установленной ТОЛЬКО если файл прошёл
+        // проверку тега (заголовок — часть AAD). Иначе эпоху не знаем: остаются все ключи.
+        // Сами файлы не меняются и не удаляются.
         let mut keep = vec![target];
         let mut keep_all = false;
-        for base in [MAIN, GENS[0], GENS[1], GENS[2]] {
-            for n in 1..1000 {
-                let qname = format!("{base}.corrupt-{n}");
-                let qp = self.path(&qname);
-                if !self.fs.exists(&qp) {
-                    break;
-                }
-                let bytes = retry(&mut self.fs, &delays, "ротация: чтение отложенного файла", |fs| fs.read(&qp, MAX_FILE))?;
-                match Header::parse(&bytes) {
-                    Ok(h) if h.vault_id == self.vault_id => {
-                        if self.ring.key(h.epoch).is_some() {
-                            if !keep.contains(&h.epoch) {
-                                keep.push(h.epoch);
-                            }
-                            report.kept_for.push(qname);
-                        }
-                    }
-                    _ => {
-                        keep_all = true;
-                        report.kept_for.push(qname);
+        let mut quarantined: Vec<String> = self.list_dir()?.into_iter().filter(|n| is_quarantined(n)).collect();
+        quarantined.sort();
+        for qname in quarantined {
+            let qp = self.path(&qname);
+            let bytes = match retry(&mut self.fs, &delays, "ротация: чтение отложенного файла", |fs| fs.read(&qp, MAX_FILE)) {
+                Ok(b) => Some(b),
+                Err(VaultError::Io { kind: io::ErrorKind::InvalidData, .. }) => None,
+                Err(e) => return Err(e),
+            };
+            match bytes.as_deref().map(|b| check_file(&self.ring, b, false)) {
+                Some(Ok((h, _))) => {
+                    if !keep.contains(&h.epoch) {
+                        keep.push(h.epoch);
                     }
                 }
+                _ => keep_all = true,
             }
+            report.kept_for.push(qname);
         }
         if keep_all {
             keep = self.ring.keys.iter().map(|(e, _)| *e).collect();
@@ -1177,6 +1249,13 @@ pub(crate) mod testkit {
         }
         fn exists(&mut self, path: &Path) -> bool {
             self.files.borrow().contains_key(path)
+        }
+        fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
+            let c = self.begin("list", dir)?;
+            if c.is_some() {
+                return Err(Self::crash_err());
+            }
+            Ok(self.files.borrow().keys().filter(|p| p.parent() == Some(dir)).map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect())
         }
     }
 }
@@ -1708,6 +1787,13 @@ mod tests {
         assert_eq!(&v2.reveal(ids[4321]).unwrap()[..], b"pass-4321");
         let size = fs.files.borrow().get(&dir().join(MAIN)).unwrap().len();
         println!("5000 записей: сохранение {save_ms} мс, открытие {open_ms} мс, файл {size} байт");
+        // Сохранение, когда .1–.3 заняты файлами по 5000 записей: каждое проверяется перед сдвигом.
+        for _ in 0..3 {
+            v.save().unwrap();
+        }
+        let t = std::time::Instant::now();
+        v.save().unwrap();
+        println!("5000 записей, .1–.3 заняты: сохранение {} мс", t.elapsed().as_millis());
         assert!(open_ms < 10_000, "открытие {open_ms} мс");
     }
 
@@ -1961,35 +2047,210 @@ mod tests {
         assert_eq!(content(&v2), before);
     }
 
-    #[test]
-    fn quarantined_files_keep_their_keys() {
-        // vault.atv испорчен в шифротексте (заголовок цел, эпоха 1) — при открытии он
-        // отложен в vault.atv.corrupt-1. Ротация доводится, но ключ эпохи 1 остаётся.
-        let (fs, ring, _) = prepared();
-        fs.files.borrow_mut().get_mut(&dir().join(MAIN)).unwrap()[70] ^= 1;
-        let (mut v, rep) = reopen(&fs, &ring).unwrap();
-        assert_eq!(rep.renamed_corrupt, vec!["vault.atv.corrupt-1".to_string()]);
-        let q = bytes_of(&fs, "vault.atv.corrupt-1");
-        let r1 = v.rotate().unwrap();
-        assert_eq!((r1.old_keys_removed.clone(), r1.old_keys_kept.clone()), (vec![], vec![1]));
-        assert_eq!(r1.kept_for, vec!["vault.atv.corrupt-1".to_string()]);
-        assert_eq!(epochs(&ring), (vec![1, 2], 0));
-        // Вторая ротация: эпоха 2 больше никому не нужна — удаляется; эпоха 1 — нет.
-        let r2 = v.rotate().unwrap();
-        assert_eq!((r2.old_keys_removed, r2.old_keys_kept), (vec![2], vec![1]));
-        assert_eq!(epochs(&ring), (vec![1, 3], 0));
-        assert_eq!(bytes_of(&fs, "vault.atv.corrupt-1"), q, "отложенный файл не тронут");
+    fn put(fs: &MemFs, name: &str, bytes: Vec<u8>) {
+        fs.files.borrow_mut().insert(dir().join(name), bytes);
+    }
 
-        // Заголовок отложенного файла не читается — эпоху не узнать: остаются ВСЕ ключи.
+    #[test]
+    fn quarantine_epoch_needs_authentication() {
+        // Исходное состояние: набор ключей [1, 2], vault.atv.corrupt-1 — целый файл эпохи 1
+        // (подтверждён тегом), поэтому первая ротация ключ 1 оставила.
+        let setup = || {
+            let (fs, ring, _) = prepared();
+            let valid_e1 = bytes_of(&fs, GENS[2]);
+            put(&fs, "vault.atv.corrupt-1", valid_e1.clone());
+            let (mut v, _) = reopen(&fs, &ring).unwrap();
+            let r = v.rotate().unwrap();
+            assert_eq!((r.old_keys_removed, epochs(&ring)), (vec![], (vec![1, 2], 0)));
+            (fs, ring, v, valid_e1)
+        };
+        let cases: [(&str, &dyn Fn(&mut Vec<u8>), Vec<u32>); 5] = [
+            ("полностью целый, эпоха 1 подтверждена", &|_| {}, vec![1, 3]),
+            ("тег повреждён, заголовок цел", &|b| *b.last_mut().unwrap() ^= 1, vec![1, 2, 3]),
+            ("эпоха подменена на существующую 2", &|b| b[OFF_EPOCH..OFF_EPOCH + 4].copy_from_slice(&2u32.to_le_bytes()), vec![1, 2, 3]),
+            ("эпоха подменена на неизвестную 99", &|b| b[OFF_EPOCH..OFF_EPOCH + 4].copy_from_slice(&99u32.to_le_bytes()), vec![1, 2, 3]),
+            ("заголовок не разбирается", &|b| b[0] ^= 0xFF, vec![1, 2, 3]),
+        ];
+        for (case, damage, expect) in cases {
+            let (fs, ring, mut v, mut q) = setup();
+            damage(&mut q);
+            put(&fs, "vault.atv.corrupt-1", q.clone());
+            let r = v.rotate().unwrap();
+            println!("{case}: ключи после ротации {:?}, удалены {:?}", epochs(&ring).0, r.old_keys_removed);
+            assert_eq!(epochs(&ring), (expect, 0), "{case}");
+            assert_eq!(r.kept_for, vec!["vault.atv.corrupt-1".to_string()], "{case}");
+            assert_eq!(bytes_of(&fs, "vault.atv.corrupt-1"), q, "{case}: отложенный файл изменён");
+        }
+    }
+
+    #[test]
+    fn quarantine_numbers_with_gaps_are_all_found() {
+        // Есть только corrupt-5 (номеров 1–4 нет) — целый файл эпохи 1: ключ 1 остаётся.
         let (fs, ring, _) = prepared();
-        fs.files.borrow_mut().get_mut(&dir().join(MAIN)).unwrap().truncate(20);
+        put(&fs, "vault.atv.corrupt-5", bytes_of(&fs, GENS[2]));
         let (mut v, _) = reopen(&fs, &ring).unwrap();
-        let r1 = v.rotate().unwrap();
-        assert!(r1.old_keys_removed.is_empty());
-        let r2 = v.rotate().unwrap();
-        assert!(r2.old_keys_removed.is_empty());
-        assert_eq!((r2.old_keys_kept, r2.kept_for), (vec![1, 2], vec!["vault.atv.corrupt-1".to_string()]));
+        let r = v.rotate().unwrap();
+        assert_eq!(r.kept_for, vec!["vault.atv.corrupt-5".to_string()]);
+        assert_eq!(epochs(&ring), (vec![1, 2], 0));
+        // corrupt-2 и corrupt-5 без 1, 3, 4, плюс vault.atv.1.corrupt-7: найдены все три;
+        // у corrupt-5 заголовок испорчен — остаются все ключи.
+        let (fs, ring, _) = prepared();
+        let ok = bytes_of(&fs, GENS[2]);
+        let mut bad = ok.clone();
+        bad[0] ^= 0xFF;
+        put(&fs, "vault.atv.corrupt-2", ok.clone());
+        put(&fs, "vault.atv.corrupt-5", bad.clone());
+        put(&fs, "vault.atv.1.corrupt-7", ok.clone());
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.rotate().unwrap();
+        let r = v.rotate().unwrap();
+        assert_eq!(r.kept_for, vec!["vault.atv.1.corrupt-7".to_string(), "vault.atv.corrupt-2".to_string(), "vault.atv.corrupt-5".to_string()]);
         assert_eq!(epochs(&ring), (vec![1, 2, 3], 0));
+        assert_eq!((bytes_of(&fs, "vault.atv.corrupt-2"), bytes_of(&fs, "vault.atv.corrupt-5")), (ok, bad));
+        // Посторонние имена не считаются отложенными файлами.
+        for n in ["vault.atv.corrupt-", "vault.atv.corrupt-1x", "vault.atv.4.corrupt-1", "x.vault.atv.corrupt-1", "vault.atv.corrupt-1.tmp"] {
+            assert!(!is_quarantined(n), "{n}");
+        }
+        // Список папки не получен — полноту проверить нельзя: ротация остановлена до
+        // изменения ключей, следующее открытие её доводит.
+        let (fs, ring, _) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "list", name: "vault", code: 1117, times: 1, after: 0 }];
+        assert!(matches!(v.rotate(), Err(VaultError::Io { code: Some(1117), .. })));
+        assert_eq!(epochs(&ring), (vec![1, 2], 2));
+        drop(v);
+        assert!(reopen(&fs, &ring).unwrap().1.rotation_resumed);
+        assert_eq!(epochs(&ring), (vec![2], 0));
+    }
+
+    // ---------- Ревью 57be83a, п. 1: обычное сохранение и доведение .tmp ----------
+
+    fn gens_snapshot(fs: &MemFs) -> Vec<Option<Vec<u8>>> {
+        GENS.iter().map(|g| fs.files.borrow().get(&dir().join(g)).cloned()).collect()
+    }
+
+    #[test]
+    fn save_quarantines_damaged_generations_instead_of_overwriting() {
+        let kinds: [(&str, &dyn Fn(&mut Vec<u8>)); 4] = [
+            ("заголовок", &|b| b[0] ^= 0xFF),
+            ("тег", &|b| *b.last_mut().unwrap() ^= 1),
+            ("обрезан", &|b| b.truncate(30)),
+            ("неизвестная эпоха", &|b| b[OFF_EPOCH] = 99),
+        ];
+        for g in GENS {
+            for (kind, damage) in &kinds {
+                let (fs, ring, _) = prepared();
+                let mut b = bytes_of(&fs, g);
+                damage(&mut b);
+                put(&fs, g, b.clone());
+                let (mut v, _) = reopen(&fs, &ring).unwrap();
+                v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+                let expect = content(&v);
+                let rep = v.save().unwrap();
+                let q = format!("{g}.corrupt-1");
+                assert_eq!(rep.quarantined, vec![q.clone()], "{g} {kind}");
+                assert!(rep.backup_copied, "{g} {kind}");
+                assert_eq!(bytes_of(&fs, &q), b, "{g} {kind}: отложенный файл не тот");
+                let r = ring.saved.borrow().clone().unwrap();
+                for gg in GENS {
+                    if let Some(bytes) = fs.files.borrow().get(&dir().join(gg)) {
+                        assert!(check_file(&r, bytes, true).is_ok(), "{g} {kind}: {gg} после сдвига не целый");
+                    }
+                }
+                assert_eq!(content(&reopen(&fs, &ring).unwrap().0), expect);
+            }
+        }
+        // Уже есть vault.atv.3.corrupt-3 (а 1 и 2 нет): новое имя — corrupt-4, старое не тронуто.
+        let (fs, ring, _) = prepared();
+        put(&fs, "vault.atv.3.corrupt-3", vec![7; 5]);
+        fs.files.borrow_mut().get_mut(&dir().join(GENS[2])).unwrap()[0] ^= 0xFF;
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        assert_eq!(v.save().unwrap().quarantined, vec!["vault.atv.3.corrupt-4".to_string()]);
+        assert_eq!(bytes_of(&fs, "vault.atv.3.corrupt-3"), vec![7; 5]);
+    }
+
+    #[test]
+    fn save_does_not_shift_when_damage_cannot_be_handled() {
+        // Перенос повреждённой .2 не удался — история не сдвигается вовсе, .1–.3 те же.
+        let (fs, ring, _) = prepared();
+        fs.files.borrow_mut().get_mut(&dir().join(GENS[1])).unwrap()[0] ^= 0xFF;
+        let before = gens_snapshot(&fs);
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.2", code: 5, times: usize::MAX, after: 0 }];
+        v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+        let expect = content(&v);
+        let rep = v.save().unwrap();
+        assert!(!rep.backup_copied && rep.quarantined.is_empty() && !rep.notes.is_empty());
+        assert_eq!(gens_snapshot(&fs), before);
+        assert_eq!(content(&reopen(&fs, &ring).unwrap().0), expect, "новые данные сохранены");
+        // Прошлая версия не прочиталась (ошибка устройства) — так же: ничего не сдвинуто.
+        let (fs, ring, _) = prepared();
+        let before = gens_snapshot(&fs);
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "read", name: "vault.atv.3", code: 1117, times: 1, after: 0 }];
+        let rep = v.save().unwrap();
+        assert!(!rep.backup_copied && !rep.notes.is_empty());
+        assert_eq!(gens_snapshot(&fs), before);
+        // Список папки (нужен для уникального имени) не получен — перенос не делается.
+        let (fs, ring, _) = prepared();
+        fs.files.borrow_mut().get_mut(&dir().join(GENS[0])).unwrap()[0] ^= 0xFF;
+        let before = gens_snapshot(&fs);
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "list", name: "vault", code: 1117, times: 1, after: 0 }];
+        let rep = v.save().unwrap();
+        assert!(!rep.backup_copied);
+        assert_eq!(gens_snapshot(&fs), before);
+    }
+
+    /// Состояние с проверенным `vault.atv.tmp` новее `vault.atv` (замена не удалась).
+    fn with_pending_tmp() -> (MemFs, MemKeyring, Vec<(String, String, Vec<u8>)>) {
+        let (fs, ring, _) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![Rule { op: "rename", name: "vault.atv.tmp", code: 5, times: usize::MAX, after: 0 }];
+        v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+        let expect = content(&v);
+        assert!(v.save().is_err());
+        assert!(names(&fs).contains(&MAIN_TMP.to_string()));
+        (fs, ring, expect)
+    }
+
+    #[test]
+    fn tmp_promotion_follows_the_same_policy() {
+        // Повреждённая .1/.2/.3 перед доведением .tmp — отложена, а не перезаписана.
+        for g in GENS {
+            let (fs, ring, expect) = with_pending_tmp();
+            let mut b = bytes_of(&fs, g);
+            *b.last_mut().unwrap() ^= 1;
+            put(&fs, g, b.clone());
+            let (v, rep) = reopen(&fs, &ring).unwrap();
+            assert!(rep.promoted_tmp, "{g}");
+            let q = format!("{g}.corrupt-1");
+            assert!(rep.renamed_corrupt.contains(&q), "{g}: {:?}", rep.renamed_corrupt);
+            assert_eq!(bytes_of(&fs, &q), b, "{g}");
+            assert_eq!(content(&v), expect, "{g}");
+        }
+        // Ошибка чтения .2 перед доведением — история не сдвинута, .1–.3 те же, .tmp доведён.
+        let (fs, ring, expect) = with_pending_tmp();
+        let before = gens_snapshot(&fs);
+        let disk =
+            MemFs { files: fs.files.clone(), rules: vec![Rule { op: "read", name: "vault.atv.2", code: 1117, times: 1, after: 0 }], ..Default::default() };
+        let rs = MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), ..Default::default() };
+        let (v, rep) = V::open_fast(disk, rs, dir(), rng()).unwrap();
+        assert!(rep.promoted_tmp && !rep.notes.is_empty());
+        assert_eq!(gens_snapshot(&fs), before);
+        assert_eq!(content(&v), expect);
+        // vault.atv повреждён и не переносится — .tmp не доводится поверх него: ошибка, диск не тронут.
+        let (fs, ring, _) = with_pending_tmp();
+        fs.files.borrow_mut().get_mut(&dir().join(MAIN)).unwrap()[70] ^= 1;
+        let snap = fs.snapshot();
+        let disk = MemFs {
+            files: fs.files.clone(),
+            rules: vec![Rule { op: "rename", name: "vault.atv", code: 5, times: usize::MAX, after: 0 }],
+            ..Default::default()
+        };
+        let rs = MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), ..Default::default() };
+        assert!(V::open_fast(disk, rs, dir(), rng()).is_err());
+        assert_eq!(*fs.files.borrow(), *snap.borrow());
     }
 
     // ---------- Ревью шага 1: полная проверка записанного ----------
