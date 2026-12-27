@@ -410,11 +410,10 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         Ok(v)
     }
 
+    /// «Файла нет» — только если так ответило само чтение: `exists()` выдаёт за отсутствие
+    /// и ошибку доступа.
     fn read_file(&mut self, name: &str) -> ReadOutcome {
         let path = self.path(name);
-        if !self.fs.exists(&path) {
-            return ReadOutcome::Missing;
-        }
         let delays = self.retry_delays;
         let bytes = match retry(&mut self.fs, &delays, "чтение файла хранилища", |fs| fs.read(&path, MAX_FILE)) {
             Ok(b) => b,
@@ -937,9 +936,13 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                 }
             }
             ReadOutcome::Missing => {}
-            _ => {
+            ReadOutcome::Corrupt => {
                 let _ = self.fs.remove(&tmp_p);
             }
+            // Содержимое неизвестно: там могут быть новейшие данные. Остановиться до любых
+            // изменений на диске; после устранения причины открытие доведёт .tmp.
+            ReadOutcome::Io(e) => return Err(e),
+            ReadOutcome::KeyMissing(e) => return Err(VaultError::KeyMissing(e)),
         }
         // vault.atv.1.tmp здесь НЕ удаляется: это маркер незавершённого сдвига (см. ниже).
         for t in ["vault.atv.1.rot.tmp", "vault.atv.2.rot.tmp", "vault.atv.3.rot.tmp", "vault.gen.tmp"] {
@@ -1558,7 +1561,10 @@ pub(crate) mod testkit {
             Ok(())
         }
         fn exists(&mut self, path: &Path) -> bool {
-            self.files.borrow().contains_key(path)
+            // Правило "exists": как `Path::exists` при ошибке доступа — «нет», хотя файл есть.
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let hidden = self.rules.iter().any(|r| r.op == "exists" && name.ends_with(r.name));
+            !hidden && self.files.borrow().contains_key(path)
         }
         fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
             let c = self.begin("list", dir)?;
@@ -3056,5 +3062,183 @@ mod tests {
         reopen(&fs, &ring).unwrap();
         assert_eq!(epochs(&ring).0, vec![1, 2]);
         assert_eq!(bytes_of(&fs, SHIFT_TMP), vec![9; 200]);
+    }
+
+    // ---------- Коммит 0.3: vault.atv.tmp не теряется при ошибке чтения и без ключа ----------
+
+    fn read_error(code: i32) -> Rule {
+        Rule { op: "read", name: MAIN_TMP, code, times: usize::MAX, after: 0 }
+    }
+
+    /// Причина устранена: .tmp доведён, история сдвинута ровно один раз, данные новые.
+    fn assert_recovered(case: &str, fs: &MemFs, ring: &MemKeyring, tmp: &[u8], old: &[Vec<u8>; 4], expect: &[(String, String, Vec<u8>)]) {
+        let (v, rep) = reopen(fs, ring).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(rep.promoted_tmp && !rep.promotion_pending && !rep.history_pending, "{case}: {rep:?}");
+        assert!(bytes_of(fs, MAIN) == tmp, "{case}: vault.atv — это прежний .tmp");
+        assert_eq!(content(&v), expect, "{case}");
+        assert_history(case, fs, ring, [&old[0], &old[1], &old[2]]);
+    }
+
+    #[test]
+    fn tmp_read_error_keeps_every_file() {
+        // 5 — доступ запрещён, 32/33 — занят, 23 — ошибка CRC, 1117 — ошибка устройства.
+        for code in [5, 32, 33, 23, 1117] {
+            // exists() отвечает верно либо, как Path::exists при ошибке доступа, «файла нет».
+            for hidden in [false, true] {
+                let case = format!("код {code}, exists скрывает файл: {hidden}");
+                let (fs, ring, expect) = with_pending_tmp();
+                let (old, tmp, snap) = (mabc(&fs), bytes_of(&fs, MAIN_TMP), fs.snapshot());
+                let mut rules = vec![read_error(code)];
+                if hidden {
+                    rules.push(Rule { op: "exists", name: MAIN_TMP, code: 0, times: 0, after: 0 });
+                }
+                for _ in 0..2 {
+                    let err = open_with(&fs, &ring, rules.clone()).unwrap_err();
+                    assert!(matches!(err, VaultError::Io { code: Some(c), .. } if c == code), "{case}: {err}");
+                    assert!(*fs.files.borrow() == *snap.borrow(), "{case}: диск изменён");
+                }
+                assert_recovered(&case, &fs, &ring, &tmp, &old, &expect);
+            }
+        }
+        // Временная ошибка (файл занят два раза) проходит за счёт повторов.
+        let (fs, ring, expect) = with_pending_tmp();
+        let (v, rep) = open_with(&fs, &ring, vec![Rule { times: 2, ..read_error(32) }]).unwrap();
+        assert!(rep.promoted_tmp);
+        assert_eq!(content(&v), expect);
+    }
+
+    #[test]
+    fn tmp_read_error_stops_before_damaged_main_is_moved() {
+        for code in [5, 1117] {
+            // vault.atv повреждён либо отсутствует; .tmp не читается.
+            for missing in [false, true] {
+                let case = format!("код {code}, vault.atv отсутствует: {missing}");
+                let (fs, ring, expect) = with_pending_tmp();
+                let tmp = bytes_of(&fs, MAIN_TMP);
+                if missing {
+                    fs.files.borrow_mut().remove(&dir().join(MAIN));
+                } else {
+                    fs.files.borrow_mut().get_mut(&dir().join(MAIN)).unwrap()[70] ^= 1;
+                }
+                let snap = fs.snapshot();
+                let err = open_with(&fs, &ring, vec![read_error(code)]).unwrap_err();
+                assert!(matches!(err, VaultError::Io { code: Some(c), .. } if c == code), "{case}: {err}");
+                assert!(*fs.files.borrow() == *snap.borrow(), "{case}: диск изменён");
+                // Причина устранена: восстановление завершается, повреждённый файл отложен.
+                let (v, rep) = reopen(&fs, &ring).unwrap();
+                assert!(rep.promoted_tmp, "{case}");
+                assert_eq!(content(&v), expect, "{case}");
+                assert!(bytes_of(&fs, MAIN) == tmp, "{case}");
+                if !missing {
+                    assert!(bytes_of(&fs, "vault.atv.corrupt-1") == snap.borrow()[&dir().join(MAIN)], "{case}");
+                }
+                for g in GENS {
+                    assert!(bytes_of(&fs, g) == snap.borrow()[&dir().join(g)], "{case}: {g} не сдвигалась");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tmp_without_key_is_kept_until_key_returns() {
+        for main_damaged in [false, true] {
+            let (fs, ring, expect) = with_pending_tmp();
+            let ring1 = ring.saved.borrow().clone().unwrap();
+            // Настоящий .tmp на эпохе 2, ключа которой в наборе нет.
+            let root2 = RootKey::from_bytes([42; 32]);
+            let (k1, k2) = (VaultKeys::derive(ring1.key(1).unwrap(), &ring1.vault_id), VaultKeys::derive(&root2, &ring1.vault_id));
+            let (h, idx) = check_file(&ring1, &bytes_of(&fs, MAIN_TMP), true).unwrap();
+            let idx = reseal_index(&idx, &k1, &k2, &ring1.vault_id, &mut *rng()).unwrap();
+            let tmp = encode(&mut *rng(), &mut Vec::new(), ring1.vault_id, &idx, 2, &k2, h.generation).unwrap();
+            put(&fs, MAIN_TMP, tmp.clone());
+            let old = mabc(&fs);
+            if main_damaged {
+                fs.files.borrow_mut().get_mut(&dir().join(MAIN)).unwrap()[70] ^= 1;
+            }
+            let snap = fs.snapshot();
+            for _ in 0..2 {
+                assert_eq!(reopen(&fs, &ring).unwrap_err(), VaultError::KeyMissing(2));
+                assert!(*fs.files.borrow() == *snap.borrow(), "диск изменён");
+            }
+            // Ключ вернулся — восстановление завершается.
+            ring.saved.borrow_mut().as_mut().unwrap().keys.push((2, root2));
+            if main_damaged {
+                let (v, rep) = reopen(&fs, &ring).unwrap();
+                assert!(rep.promoted_tmp && bytes_of(&fs, MAIN) == tmp);
+                assert_eq!(content(&v), expect);
+            } else {
+                assert_recovered("ключ вернулся", &fs, &ring, &tmp, &old, &expect);
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_tmp_follows_existing_policy() {
+        let kinds: [(&str, &dyn Fn(&mut Vec<u8>)); 4] =
+            [("метка", &|b| b[0] ^= 0xFF), ("тег", &|b| *b.last_mut().unwrap() ^= 1), ("обрезан", &|b| b.truncate(40)), ("пустой", &|b| b.clear())];
+        for (kind, damage) in kinds {
+            let (fs, ring, _) = with_pending_tmp();
+            fs.files.borrow_mut().remove(&dir().join(MAIN_TMP));
+            let before = content(&reopen(&fs, &ring).unwrap().0);
+            let (fs, ring, _) = with_pending_tmp();
+            let snap = fs.snapshot();
+            let mut b = bytes_of(&fs, MAIN_TMP);
+            damage(&mut b);
+            put(&fs, MAIN_TMP, b);
+            let (v, rep) = reopen(&fs, &ring).unwrap();
+            assert!(!rep.promoted_tmp, "{kind}");
+            assert_eq!(content(&v), before, "{kind}: открыт прежний vault.atv");
+            assert!(!names(&fs).contains(&MAIN_TMP.to_string()), "{kind}: повреждённый .tmp убран");
+            for n in [MAIN, GENS[0], GENS[1], GENS[2]] {
+                assert!(bytes_of(&fs, n) == snap.borrow()[&dir().join(n)], "{kind}: {n} изменён");
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_file_is_not_reported_as_missing() {
+        // exists() говорит «нет», чтение — «доступ запрещён»: ни один файл хранилища не
+        // считается отсутствующим, пустое хранилище не создаётся, диск не меняется.
+        for name in [MAIN, MAIN_TMP] {
+            let (fs, ring, _) = with_pending_tmp();
+            let snap = fs.snapshot();
+            let rules = vec![Rule { op: "read", name, code: 5, times: usize::MAX, after: 0 }, Rule { op: "exists", name, code: 0, times: 0, after: 0 }];
+            assert!(matches!(open_with(&fs, &ring, rules).unwrap_err(), VaultError::Io { code: Some(5), .. }), "{name}");
+            assert!(*fs.files.borrow() == *snap.borrow(), "{name}: диск изменён");
+        }
+        // Файла действительно нет — это по-прежнему «нет», а не ошибка.
+        let (fs, ring, before) = prepared();
+        let snap = fs.snapshot();
+        let (v, rep) = reopen(&fs, &ring).unwrap();
+        assert!(!rep.promoted_tmp);
+        assert_eq!(content(&v), before);
+        assert!(*fs.files.borrow() == *snap.borrow());
+    }
+
+    #[test]
+    fn real_file_system_read_error_is_not_missing() {
+        // Настоящая ФС, StdFs. Вместо .tmp — папка с этим именем: на Windows чтение даёт
+        // «доступ запрещён» (5), на Linux — EISDIR. Отдельная временная папка теста.
+        let d = std::env::temp_dir().join(format!("atom-vault-tmp-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let ring = MemKeyring::default();
+        let mut v = Vault::create(StdFs, ring.clone(), d.clone(), rng()).unwrap();
+        v.add_entry("https://a.example", "a", "", b"p", 1).unwrap();
+        v.save().unwrap();
+        drop(v);
+        let main = std::fs::read(d.join(MAIN)).unwrap();
+        std::fs::create_dir(d.join(MAIN_TMP)).unwrap();
+        let err = Vault::open(StdFs, ring.clone(), d.clone(), rng()).map(|_| ()).unwrap_err();
+        println!("настоящая ФС: {err}");
+        assert!(matches!(err, VaultError::Io { .. }), "{err}");
+        #[cfg(windows)]
+        assert!(matches!(err, VaultError::Io { code: Some(5), .. }), "{err}");
+        assert!(d.join(MAIN_TMP).is_dir());
+        assert_eq!(std::fs::read(d.join(MAIN)).unwrap(), main);
+        std::fs::remove_dir(d.join(MAIN_TMP)).unwrap();
+        let (v, _) = Vault::open(StdFs, ring, d.clone(), rng()).unwrap();
+        assert_eq!(v.len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
