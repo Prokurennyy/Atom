@@ -95,6 +95,12 @@ pub fn is_quarantined(name: &str) -> bool {
         .any(|base| name.strip_prefix(base).and_then(|r| r.strip_prefix(".corrupt-")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
+/// След прежнего хранилища: любая версия `vault.atv`, в том числе временная и отложенная
+/// в `*.corrupt-N`, или подсказка `vault.gen`, которая пишется только после `vault.atv`.
+fn is_vault_trace(name: &str) -> bool {
+    name.starts_with(MAIN) || name == GEN_HINT
+}
+
 /// Кратковременные ошибки (файл занят антивирусом или индексатором): повтор (Д18).
 fn transient(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
@@ -997,8 +1003,12 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                         (h, i)
                     }
                     None if main_missing && !any_gen_present && report.renamed_corrupt.is_empty() && self.ring.keys.len() == 1 && self.ring.rotating == 0 => {
-                        // Набор ключей есть, файлов нет совсем (сбой при создании или файлы удалены
-                        // вручную). Данных терять нечего; создаём пустое и сообщаем.
+                        // Набор ключей есть, файлов нет совсем (сбой при создании). Прежде чем
+                        // создать пустое, проверить саму папку: отчёт знает только об этом открытии,
+                        // а повреждённые версии могли быть отложены раньше.
+                        if self.list_dir()?.iter().any(|n| is_vault_trace(n)) {
+                            return Err(VaultError::NoReadableVault);
+                        }
                         let epoch = self.ring.keys[0].0;
                         self.epoch = epoch;
                         self.keys = VaultKeys::derive(&self.ring.keys[0].1, &self.vault_id);
@@ -3240,5 +3250,85 @@ mod tests {
         let (v, _) = Vault::open(StdFs, ring, d.clone(), rng()).unwrap();
         assert_eq!(v.len(), 1);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // ---------- Н1: пустое хранилище не создаётся рядом со следами прежнего ----------
+
+    /// Папка без единого файла хранилища, набор ключей с одной эпохой.
+    fn keys_without_files() -> (MemFs, MemKeyring) {
+        let (_, ring, _) = prepared();
+        (MemFs::new(), ring)
+    }
+
+    #[test]
+    fn total_damage_never_turns_into_empty_vault() {
+        let (fs, ring, before) = prepared();
+        let originals = mabc(&fs);
+        for n in [MAIN, GENS[0], GENS[1], GENS[2]] {
+            fs.files.borrow_mut().get_mut(&dir().join(n)).unwrap()[70] ^= 1;
+        }
+        let damaged = [MAIN, GENS[0], GENS[1], GENS[2]].map(|n| bytes_of(&fs, n));
+        assert_eq!(reopen(&fs, &ring).unwrap_err(), VaultError::NoReadableVault);
+        let snap = fs.snapshot();
+        for n in 2..5 {
+            assert_eq!(reopen(&fs, &ring).unwrap_err(), VaultError::NoReadableVault, "открытие {n}");
+            assert!(*fs.files.borrow() == *snap.borrow(), "открытие {n}: диск изменён");
+        }
+        for (n, b) in [MAIN, GENS[0], GENS[1], GENS[2]].iter().zip(&damaged) {
+            assert!(bytes_of(&fs, &format!("{n}.corrupt-1")) == *b, "{n}: отложенный файл не тот");
+        }
+        // То же без vault.gen: достаточно самих отложенных файлов.
+        fs.files.borrow_mut().remove(&dir().join(GEN_HINT));
+        assert_eq!(reopen(&fs, &ring).unwrap_err(), VaultError::NoReadableVault);
+        // Владелец вернул целую версию — данные открываются.
+        put(&fs, MAIN, originals[0].clone());
+        assert_eq!(content(&reopen(&fs, &ring).unwrap().0), before);
+    }
+
+    #[test]
+    fn any_trace_of_old_vault_blocks_empty_initialization() {
+        let traces = ["vault.atv.corrupt-1", "vault.atv.corrupt-7", "vault.atv.1.corrupt-1", "vault.atv.2.corrupt-3", "vault.atv.3.corrupt-12", GEN_HINT];
+        for name in traces {
+            for data in [vec![], vec![1, 2, 3]] {
+                let (fs, ring) = keys_without_files();
+                put(&fs, name, data);
+                let snap = fs.snapshot();
+                assert_eq!(reopen(&fs, &ring).unwrap_err(), VaultError::NoReadableVault, "{name}");
+                assert!(*fs.files.borrow() == *snap.borrow(), "{name}: диск изменён");
+                // exists() скрывает файл — решение всё равно по списку папки.
+                let hidden = vec![Rule { op: "exists", name, code: 0, times: 0, after: 0 }];
+                assert_eq!(open_with(&fs, &ring, hidden).unwrap_err(), VaultError::NoReadableVault, "{name}");
+                assert!(*fs.files.borrow() == *snap.borrow(), "{name}: диск изменён");
+            }
+        }
+    }
+
+    #[test]
+    fn listing_error_blocks_empty_initialization() {
+        for code in [5, 1117] {
+            let (fs, ring) = keys_without_files();
+            let err = open_with(&fs, &ring, vec![Rule { op: "list", name: "", code, times: usize::MAX, after: 0 }]).unwrap_err();
+            assert!(matches!(err, VaultError::Io { code: Some(c), .. } if c == code), "{err}");
+            assert!(fs.files.borrow().is_empty(), "ничего не создано");
+            // Список снова доступен — следов нет, пустое хранилище создаётся.
+            assert!(reopen(&fs, &ring).unwrap().1.initialized_empty);
+        }
+    }
+
+    #[test]
+    fn truly_new_vault_is_still_initialized() {
+        let (fs, ring) = keys_without_files();
+        // Посторонние файлы следами хранилища не считаются.
+        for n in [".lock", "vault.key", "notes.txt"] {
+            put(&fs, n, vec![1]);
+        }
+        let (mut v, rep) = reopen(&fs, &ring).unwrap();
+        assert!(rep.initialized_empty && v.is_empty());
+        v.add_entry("https://a.example", "a", "", b"p", 1).unwrap();
+        v.save().unwrap();
+        drop(v);
+        let (v, rep) = reopen(&fs, &ring).unwrap();
+        assert!(!rep.initialized_empty);
+        assert_eq!(v.len(), 1);
     }
 }
