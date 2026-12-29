@@ -391,6 +391,11 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         if ring_store.load()?.is_some() || fs.exists(&dir.join(MAIN)) {
             return Err(VaultError::AlreadyExists);
         }
+        // Та же проверка папки, что и перед пустым хранилищем в `recover_and_load`: рядом со
+        // следами прежнего хранилища новый ключ не создаётся и ничего не пишется.
+        if retry(&mut fs, &DEFAULT_DELAYS, "список файлов папки", |fs| fs.list(&dir))?.iter().any(|n| is_vault_trace(n)) {
+            return Err(VaultError::NoReadableVault);
+        }
         let mut vault_id = [0u8; 16];
         rng.fill(&mut vault_id)?;
         let root = RootKey::generate(&mut *rng)?;
@@ -2213,7 +2218,7 @@ mod tests {
         let fs = MemFs::new();
         let ring = MemKeyring::default();
         let mut crashing = fs.clone();
-        crashing.crash_at = Some((0, Crash::Before));
+        crashing.crash_at = Some((1, Crash::Before)); // 0 — список папки, 1 — запись первого файла
         assert!(V::create(crashing, ring.clone(), dir(), rng()).is_err());
         assert!(ring.saved.borrow().is_some());
         let (v, rep) = reopen(&fs, &ring).unwrap();
@@ -3529,5 +3534,138 @@ mod tests {
         assert!(matches!(rep.rotation_pending, Some(VaultError::Keyring(_))));
         assert_eq!(content(&v), before);
         v.save().unwrap();
+    }
+
+    // ---------- create(): новое хранилище не создаётся рядом со следами прежнего ----------
+
+    /// create() с правилами ошибок и новым, пустым набором ключей.
+    fn try_create(fs: &MemFs, rules: Vec<Rule>) -> (Result<V, VaultError>, MemKeyring) {
+        let ring = MemKeyring::default();
+        let disk = MemFs { files: fs.files.clone(), rules, ..Default::default() };
+        (V::create(disk, ring.clone(), dir(), rng()), ring)
+    }
+
+    #[test]
+    fn create_refuses_next_to_old_vault_traces() {
+        let traces = [
+            "vault.atv.corrupt-1",
+            "vault.atv.corrupt-7",
+            "vault.atv.1.corrupt-1",
+            "vault.atv.2.corrupt-3",
+            "vault.atv.3.corrupt-12",
+            MAIN_TMP,
+            SHIFT_TMP,
+            GENS[0],
+            GENS[1],
+            GENS[2],
+            GEN_HINT,
+        ];
+        for name in traces {
+            for data in [vec![], vec![1, 2, 3]] {
+                // exists() отвечает верно либо скрывает файл: решение — по списку папки.
+                for hidden in [false, true] {
+                    let fs = MemFs::new();
+                    put(&fs, name, data.clone());
+                    put(&fs, "notes.txt", vec![9]);
+                    let snap = fs.snapshot();
+                    let rules = if hidden { vec![Rule { op: "exists", name, code: 0, times: 0, after: 0 }] } else { vec![] };
+                    let (r, ring) = try_create(&fs, rules);
+                    assert_eq!(r.unwrap_err(), VaultError::NoReadableVault, "{name}");
+                    assert!(*fs.files.borrow() == *snap.borrow(), "{name}: диск изменён");
+                    assert!(ring.saved.borrow().is_none(), "{name}: набор ключей создан");
+                    assert_eq!(*ring.stores.borrow(), 0, "{name}: store() вызывался");
+                }
+            }
+        }
+        // Сам vault.atv: прежняя ошибка, а если exists() его скрыл — его находит список.
+        for (hidden, expect) in [(false, VaultError::AlreadyExists), (true, VaultError::NoReadableVault)] {
+            let fs = MemFs::new();
+            put(&fs, MAIN, vec![1, 2, 3]);
+            let snap = fs.snapshot();
+            let rules = if hidden { vec![Rule { op: "exists", name: MAIN, code: 0, times: 0, after: 0 }] } else { vec![] };
+            let (r, ring) = try_create(&fs, rules);
+            assert_eq!(r.unwrap_err(), expect);
+            assert!(*fs.files.borrow() == *snap.borrow());
+            assert!(ring.saved.borrow().is_none());
+        }
+    }
+
+    #[test]
+    fn create_refuses_after_total_damage_and_lost_keys() {
+        // Настоящий путь: все версии повреждены и отложены, затем пропал набор ключей.
+        let (fs, ring, _) = prepared();
+        for n in [MAIN, GENS[0], GENS[1], GENS[2]] {
+            fs.files.borrow_mut().get_mut(&dir().join(n)).unwrap()[70] ^= 1;
+        }
+        assert_eq!(reopen(&fs, &ring).unwrap_err(), VaultError::NoReadableVault);
+        let snap = fs.snapshot();
+        let (r, lost) = try_create(&fs, vec![]);
+        assert_eq!(r.unwrap_err(), VaultError::NoReadableVault);
+        assert!(*fs.files.borrow() == *snap.borrow(), "диск изменён");
+        assert!(lost.saved.borrow().is_none());
+    }
+
+    #[test]
+    fn create_fails_when_directory_cannot_be_listed() {
+        for code in [5, 1117] {
+            for with_trace in [false, true] {
+                let fs = MemFs::new();
+                if with_trace {
+                    put(&fs, "vault.atv.corrupt-1", vec![1, 2, 3]);
+                }
+                let snap = fs.snapshot();
+                let (r, ring) = try_create(&fs, vec![Rule { op: "list", name: "", code, times: usize::MAX, after: 0 }]);
+                let err = r.unwrap_err();
+                assert!(matches!(err, VaultError::Io { code: Some(c), .. } if c == code), "{err}");
+                assert!(*fs.files.borrow() == *snap.borrow(), "код {code}: диск изменён");
+                assert!(ring.saved.borrow().is_none(), "код {code}: набор ключей создан");
+                // Список снова доступен: решает содержимое папки.
+                assert_eq!(try_create(&fs, vec![]).0.is_ok(), !with_trace);
+            }
+        }
+    }
+
+    #[test]
+    fn create_works_in_new_directory() {
+        // Пустая папка и папка с посторонними файлами; они остаются как были.
+        let foreign = ["notes.txt", "atom.json", ".lock", "my-vault.atv", "vault.gen.bak"];
+        for names_in_dir in [&foreign[..0], &foreign[..]] {
+            let fs = MemFs::new();
+            for n in names_in_dir {
+                put(&fs, n, vec![7; 3]);
+            }
+            let (r, ring) = try_create(&fs, vec![]);
+            let mut v = r.unwrap();
+            assert!(v.is_empty());
+            assert_eq!(epochs(&ring), (vec![1], 0));
+            v.add_entry("https://a.example", "a", "", b"p", 1).unwrap();
+            v.save().unwrap();
+            drop(v);
+            assert_eq!(reopen(&fs, &ring).unwrap().0.len(), 1);
+            for n in names_in_dir {
+                assert_eq!(bytes_of(&fs, n), vec![7; 3], "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn create_on_real_file_system() {
+        let d = std::env::temp_dir().join(format!("atom-vault-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("vault.atv.2.corrupt-3"), b"old").unwrap();
+        let ring = MemKeyring::default();
+        let err = Vault::create(StdFs, ring.clone(), d.clone(), rng()).map(|_| ()).unwrap_err();
+        assert_eq!(err, VaultError::NoReadableVault);
+        assert!(ring.saved.borrow().is_none());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        assert_eq!(std::fs::read(d.join("vault.atv.2.corrupt-3")).unwrap(), b"old");
+        std::fs::remove_file(d.join("vault.atv.2.corrupt-3")).unwrap();
+        assert!(Vault::create(StdFs, ring, d.clone(), rng()).is_ok());
+        // Папки нет вовсе: ошибка до создания ключа, сама папка не появляется.
+        std::fs::remove_dir_all(&d).unwrap();
+        let ring = MemKeyring::default();
+        assert!(matches!(Vault::create(StdFs, ring.clone(), d.clone(), rng()).map(|_| ()), Err(VaultError::Io { .. })));
+        assert!(ring.saved.borrow().is_none() && !d.exists());
     }
 }
