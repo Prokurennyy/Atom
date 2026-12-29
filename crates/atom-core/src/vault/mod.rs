@@ -56,6 +56,10 @@ pub enum VaultError {
     /// Сдвиг истории начат и не закончен либо состояние `vault.atv.1.tmp` неоднозначно
     /// (строка — причина). `vault.atv` не перезаписан; повтор продолжит с того же места.
     HistoryPending(&'static str),
+    /// `KeyringStore::store` не смог установить, какой набор ключей теперь сохранён: прежний
+    /// или новый. Экземпляр хранилища больше ничего не меняет и не пишет; нужно закрыть его и
+    /// открыть заново. `step` — шаг, `code` — код ошибки ОС.
+    KeyringUnsettled { step: &'static str, code: Option<i32> },
 }
 
 /// Что не так с файлом хранилища. Без данных.
@@ -110,6 +114,9 @@ impl fmt::Display for VaultError {
             VaultError::Verify(p) => write!(f, "записанный файл не прошёл проверку: {p}"),
             VaultError::PromotionPending => write!(f, "незавершённое сохранение ожидает доведения: история не подготовлена"),
             VaultError::HistoryPending(why) => write!(f, "сдвиг истории не завершён, vault.atv не перезаписан: {why}"),
+            VaultError::KeyringUnsettled { step, code } => {
+                write!(f, "состояние набора ключей не определено на шаге «{step}» ({code:?}): закройте хранилище и откройте заново")
+            }
             VaultError::RotationBlocked { file, problem } => {
                 write!(f, "ротация остановлена до удаления старых ключей: {file} — {problem}")
             }
@@ -167,7 +174,7 @@ impl Keyring {
 
 /// Контракт между ядром и хранилищем набора ключей.
 ///
-/// Ядро полагается на три свойства, и их обязана обеспечить реализация:
+/// Ядро полагается на четыре свойства, и их обязана обеспечить реализация:
 ///
 /// 1. **Долговечность до возврата.** `store` возвращает `Ok`, только когда новый набор
 ///    записан так, что переживёт аварийное завершение процесса и (насколько это вообще
@@ -177,6 +184,10 @@ impl Keyring {
 ///    реализация хранит предыдущую версию и выбирает ту, что читается целиком (Д18, п. 1).
 /// 3. **Ничего не теряется молча.** Ошибка чтения — ошибка `load`, а не пустой набор.
 ///    `Ok(None)` значит только «набора ещё нет».
+/// 4. **Ошибка `store` однозначна.** [`VaultError::KeyringUnsettled`] — сохранён мог быть и
+///    прежний, и новый набор. Любая другая ошибка — гарантированно действует прежний. После
+///    `KeyringUnsettled` ядро к этому экземпляру `KeyringStore` больше не обращается: какой
+///    набор действует, покажет `load` при новом открытии.
 ///
 /// На этих свойствах держится ротация (Д3): новый ключ сохраняется через `store` до того,
 /// как им зашифрован хоть один файл, а старый убирается только после того, как ни один
@@ -198,21 +209,27 @@ pub(crate) mod testing {
 
     /// Набор ключей в памяти. Состояние общее (Rc), чтобы «перезапуск» видел то же самое.
     /// `fail_store_at = Some(n)` — n-й вызов `store` (с нуля) завершается ошибкой без записи;
-    /// `crash_after_store_at = Some(n)` — n-й вызов записывает и сообщает «сбой» (процесс упал
-    /// сразу после долговечной записи).
+    /// `crash_after_store_at = Some(n)` — n-й вызов записывает новый набор, но сообщает
+    /// `KeyringUnsettled` (сбой сразу после долговечной записи);
+    /// `unsettled_store_at = Some(n)` — n-й вызов сообщает то же, но действует прежний набор.
+    /// `calls` — сколько раз обращались именно к этому экземпляру.
     #[derive(Clone, Default)]
     pub struct MemKeyring {
         pub saved: Rc<RefCell<Option<Keyring>>>,
         pub stores: Rc<RefCell<usize>>,
         pub fail_store_at: Option<usize>,
         pub crash_after_store_at: Option<usize>,
+        pub unsettled_store_at: Option<usize>,
+        pub calls: usize,
     }
 
     impl KeyringStore for MemKeyring {
         fn load(&mut self) -> Result<Option<Keyring>, VaultError> {
+            self.calls += 1;
             Ok(self.saved.borrow().clone())
         }
         fn store(&mut self, ring: &Keyring) -> Result<(), VaultError> {
+            self.calls += 1;
             let n = {
                 let mut s = self.stores.borrow_mut();
                 *s += 1;
@@ -221,9 +238,12 @@ pub(crate) mod testing {
             if self.fail_store_at == Some(n) {
                 return Err(VaultError::Keyring("тестовый отказ записи"));
             }
+            if self.unsettled_store_at == Some(n) {
+                return Err(VaultError::KeyringUnsettled { step: "тест: запись не подтверждена", code: Some(1117) });
+            }
             *self.saved.borrow_mut() = Some(ring.clone());
             if self.crash_after_store_at == Some(n) {
-                return Err(VaultError::Keyring("тестовый сбой после записи"));
+                return Err(VaultError::KeyringUnsettled { step: "тест: сбой после записи", code: Some(1117) });
             }
             Ok(())
         }

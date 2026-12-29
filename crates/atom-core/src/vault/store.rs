@@ -269,6 +269,8 @@ pub struct Vault<F: FsOps, R: KeyringStore> {
     known_index_nonces: Vec<[u8; NONCE_LEN]>,
     /// Поколение проверенного `vault.atv.tmp`, доведение которого отложено (см. `OpenReport`).
     pending_promotion: Option<u64>,
+    /// Ошибка `KeyringUnsettled`, после которой экземпляр ничего не меняет и не пишет.
+    keyring_unsettled: Option<VaultError>,
     /// Паузы между повторами (Д18): 100, 300, 1000 мс. В тестах — нули.
     pub retry_delays: [Duration; 3],
     /// Только в тестах: испортить данные перед записью, чтобы проверить, что проверка
@@ -408,12 +410,32 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             index: Index::default(),
             known_index_nonces: Vec::new(),
             pending_promotion: None,
+            keyring_unsettled: None,
             retry_delays: DEFAULT_DELAYS,
             #[cfg(test)]
             sabotage: None,
         };
         v.save()?;
         Ok(v)
+    }
+
+    /// Отказ любой изменяющей операции, если состояние набора ключей не определено.
+    fn check_settled(&self) -> Result<(), VaultError> {
+        self.keyring_unsettled.clone().map_or(Ok(()), Err)
+    }
+
+    /// Единственное место, где открытое хранилище меняет набор ключей. `self.ring` меняется
+    /// только после `Ok`; неопределённый исход запоминается до закрытия экземпляра.
+    fn store_ring(&mut self, ring: Keyring) -> Result<(), VaultError> {
+        self.check_settled()?;
+        if let Err(e) = self.ring_store.store(&ring) {
+            if matches!(e, VaultError::KeyringUnsettled { .. }) {
+                self.keyring_unsettled = Some(e.clone());
+            }
+            return Err(e);
+        }
+        self.ring = ring;
+        Ok(())
     }
 
     /// «Файла нет» — только если так ответило само чтение: `exists()` выдаёт за отсутствие
@@ -830,6 +852,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
 
     /// Сохранить текущее состояние как новое поколение.
     pub fn save(&mut self) -> Result<SaveReport, VaultError> {
+        self.check_settled()?;
         // Запись поверх отложенного .tmp потеряла бы его — сначала довести (ревью 069e439).
         self.try_promote()?;
         let generation = self.generation.checked_add(1).ok_or(VaultError::Limit("поколение"))?;
@@ -863,6 +886,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             index: Index::default(),
             known_index_nonces: Vec::new(),
             pending_promotion: None,
+            keyring_unsettled: None,
             retry_delays: DEFAULT_DELAYS,
             #[cfg(test)]
             sabotage: None,
@@ -890,6 +914,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
             index: Index::default(),
             known_index_nonces: Vec::new(),
             pending_promotion: None,
+            keyring_unsettled: None,
             retry_delays: [Duration::ZERO; 3],
             sabotage: None,
         };
@@ -1053,6 +1078,8 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         if self.ring.rotating != 0 {
             match self.finish_rotation() {
                 Ok(_) => report.rotation_resumed = true,
+                // Какой набор ключей действует, неизвестно: такое хранилище открытым не считается.
+                Err(e @ VaultError::KeyringUnsettled { .. }) => return Err(e),
                 Err(e) => report.rotation_pending = Some(e),
             }
         }
@@ -1102,6 +1129,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
 
     /// Новая запись в памяти. На диск — через [`Vault::save`].
     pub fn add_entry(&mut self, origin: &str, username: &str, note: &str, password: &[u8], now: u64) -> Result<EntryId, VaultError> {
+        self.check_settled()?;
         if origin.is_empty() {
             return Err(VaultError::Format("пустой сайт"));
         }
@@ -1155,6 +1183,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
 
     /// Сменить пароль: прежний уходит в историю (слот 1), история сдвигается, лишнее отбрасывается.
     pub fn set_password(&mut self, id: EntryId, password: &[u8], now: u64) -> Result<(), VaultError> {
+        self.check_settled()?;
         if password.len() > MAX_PASSWORD {
             return Err(VaultError::Limit("длина пароля"));
         }
@@ -1190,6 +1219,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
 
     /// Изменить сайт, логин, заметку. Смена сайта перезапечатывает пароли: сайт входит в AAD (Д11).
     pub fn update_entry(&mut self, id: EntryId, origin: &str, username: &str, note: &str, now: u64) -> Result<(), VaultError> {
+        self.check_settled()?;
         if origin.is_empty() {
             return Err(VaultError::Format("пустой сайт"));
         }
@@ -1225,6 +1255,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
     /// Убрать запись из индекса. Копии в `.1`–`.3` и резервных копиях остаются (Д5);
     /// их очистка — отдельная операция более поздних шагов.
     pub fn remove_entry(&mut self, id: EntryId) -> Result<(), VaultError> {
+        self.check_settled()?;
         let i = self.find(id)?;
         self.index.entries.remove(i);
         Ok(())
@@ -1235,6 +1266,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
     /// Сменить ключ хранилища. Шаг 1 протокола — сохранить новый ключ в наборе ключей до
     /// того, как им зашифрован хоть один файл.
     pub fn rotate(&mut self) -> Result<RotateReport, VaultError> {
+        self.check_settled()?;
         self.try_promote()?;
         if self.ring.rotating != 0 {
             return self.finish_rotation();
@@ -1247,8 +1279,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         let mut ring = self.ring.clone();
         ring.keys.push((new_epoch, root));
         ring.rotating = new_epoch;
-        self.ring_store.store(&ring)?;
-        self.ring = ring;
+        self.store_ring(ring)?;
         self.finish_rotation()
     }
 
@@ -1373,8 +1404,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         report.old_keys_kept = keep.iter().copied().filter(|e| *e != target).collect();
         ring.keys.retain(|(e, _)| keep.contains(e));
         ring.rotating = 0;
-        self.ring_store.store(&ring)?;
-        self.ring = ring;
+        self.store_ring(ring)?;
         Ok(report)
     }
 
@@ -3330,5 +3360,174 @@ mod tests {
         let (v, rep) = reopen(&fs, &ring).unwrap();
         assert!(!rep.initialized_empty);
         assert_eq!(v.len(), 1);
+    }
+
+    // ---------- Н2: после неопределённой ошибки KeyringStore экземпляр ничего не меняет ----------
+
+    fn is_unsettled<T: std::fmt::Debug>(r: Result<T, VaultError>) -> bool {
+        matches!(r, Err(VaultError::KeyringUnsettled { .. }))
+    }
+
+    fn saved_keys(ring: &MemKeyring) -> Vec<(u32, [u8; 32])> {
+        ring.saved.borrow().as_ref().unwrap().keys.iter().map(|(e, k)| (*e, *k.expose())).collect()
+    }
+
+    /// Все изменяющие операции отказывают, чтение работает, ни диск, ни набор ключей не тронуты.
+    fn assert_frozen(case: &str, v: &mut V, fs: &MemFs, ring: &MemKeyring, before: &[(String, String, Vec<u8>)]) {
+        let (snap, keys, calls, ops) = (fs.snapshot(), saved_keys(ring), v.ring_store.calls, v.fs.ops);
+        let id = v.entries()[0].id;
+        for _ in 0..2 {
+            assert!(is_unsettled(v.save()), "{case}: save");
+            assert!(is_unsettled(v.rotate()), "{case}: rotate");
+            assert!(is_unsettled(v.add_entry("https://n.example", "n", "", b"p", 9)), "{case}: add_entry");
+            assert!(is_unsettled(v.set_password(id, b"new", 9)), "{case}: set_password");
+            assert!(is_unsettled(v.update_entry(id, "https://n.example", "n", "", 9)), "{case}: update_entry");
+            assert!(is_unsettled(v.remove_entry(id)), "{case}: remove_entry");
+        }
+        assert_eq!(v.ring_store.calls, calls, "{case}: к KeyringStore больше не обращаются");
+        assert_eq!(v.fs.ops, ops, "{case}: ни одной операции с диском");
+        assert!(*fs.files.borrow() == *snap.borrow(), "{case}: диск изменён");
+        assert!(saved_keys(ring) == keys, "{case}: набор ключей изменён");
+        assert_eq!(content(v), before, "{case}: чтение работает, данные прежние");
+    }
+
+    #[test]
+    fn unsettled_store_at_rotation_start_freezes_vault() {
+        // stored: новый набор уже сохранён, хотя store() вернул ошибку; иначе действует прежний.
+        for stored in [true, false] {
+            let case = format!("начало ротации, набор сохранён: {stored}");
+            let (fs, ring, before) = prepared();
+            let snap = fs.snapshot();
+            let (mut v, _) = reopen(&fs, &ring).unwrap();
+            let n = Some(*ring.stores.borrow());
+            if stored {
+                v.ring_store.crash_after_store_at = n;
+            } else {
+                v.ring_store.unsettled_store_at = n;
+            }
+            assert!(is_unsettled(v.rotate()), "{case}");
+            assert!(*fs.files.borrow() == *snap.borrow(), "{case}: следующие шаги ротации не выполнялись");
+            assert_eq!(epochs(&ring), if stored { (vec![1, 2], 2) } else { (vec![1], 0) }, "{case}");
+            let keys = saved_keys(&ring);
+            assert_frozen(&case, &mut v, &fs, &ring, &before);
+            drop(v);
+            // Новое открытие узнаёт набор через load().
+            let (mut v, rep) = reopen(&fs, &ring).unwrap();
+            assert_eq!(rep.rotation_resumed, stored, "{case}");
+            assert_eq!(content(&v), before, "{case}");
+            if stored {
+                // Ротация доведена тем самым ключом эпохи 2, второго ключа не появилось.
+                assert_eq!(v.epoch(), 2, "{case}");
+                assert!(saved_keys(&ring) == keys[1..], "{case}: ключ эпохи 2 тот же");
+            } else {
+                assert_eq!(v.epoch(), 1, "{case}");
+                v.rotate().unwrap();
+                assert_eq!(epochs(&ring), (vec![2], 0), "{case}");
+            }
+            v.save().unwrap();
+        }
+    }
+
+    #[test]
+    fn unsettled_store_at_rotation_end_freezes_vault() {
+        for stored in [true, false] {
+            let case = format!("конец ротации, набор сохранён: {stored}");
+            let (fs, ring, before) = prepared();
+            let (mut v, _) = reopen(&fs, &ring).unwrap();
+            let n = Some(*ring.stores.borrow() + 1);
+            if stored {
+                v.ring_store.crash_after_store_at = n;
+            } else {
+                v.ring_store.unsettled_store_at = n;
+            }
+            assert!(is_unsettled(v.rotate()), "{case}");
+            assert_eq!(epochs(&ring), if stored { (vec![2], 0) } else { (vec![1, 2], 2) }, "{case}");
+            assert_frozen(&case, &mut v, &fs, &ring, &before);
+            drop(v);
+            let (mut v, rep) = reopen(&fs, &ring).unwrap();
+            assert_eq!(rep.rotation_resumed, !stored, "{case}");
+            assert_eq!((v.epoch(), epochs(&ring)), (2, (vec![2], 0)), "{case}");
+            assert_eq!(content(&v), before, "{case}");
+            v.save().unwrap();
+        }
+    }
+
+    #[test]
+    fn open_does_not_hide_unsettled_keyring() {
+        for stored in [true, false] {
+            // Ротация начата и прервана; при доведении внутри open() store() не определён.
+            let (fs, ring, before) = prepared();
+            let (mut v, _) = reopen(&fs, &ring).unwrap();
+            v.ring_store.crash_after_store_at = Some(*ring.stores.borrow());
+            assert!(is_unsettled(v.rotate()));
+            drop(v);
+            let n = Some(*ring.stores.borrow());
+            let mut rs = MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), ..Default::default() };
+            if stored {
+                rs.crash_after_store_at = n;
+            } else {
+                rs.unsettled_store_at = n;
+            }
+            assert!(is_unsettled(V::open_fast(fs.restart(), rs, dir(), rng())), "набор сохранён: {stored}");
+            let (v, rep) = reopen(&fs, &ring).unwrap();
+            assert!(rep.rotation_pending.is_none());
+            assert_eq!((v.epoch(), epochs(&ring)), (2, (vec![2], 0)));
+            assert_eq!(content(&v), before);
+        }
+    }
+
+    #[test]
+    fn create_reports_unsettled_keyring() {
+        for stored in [true, false] {
+            let (fs, ring) = (MemFs::new(), MemKeyring::default());
+            let mut rs = ring.clone();
+            if stored {
+                rs.crash_after_store_at = Some(0);
+            } else {
+                rs.unsettled_store_at = Some(0);
+            }
+            assert!(is_unsettled(V::create(fs.restart(), rs, dir(), rng())));
+            assert!(fs.files.borrow().is_empty(), "ни одного файла хранилища");
+            if stored {
+                assert!(reopen(&fs, &ring).unwrap().1.initialized_empty);
+            } else {
+                assert!(V::create(fs.restart(), ring.clone(), dir(), rng()).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_store_error_does_not_freeze_vault() {
+        // Начало ротации: действует прежний набор — экземпляр продолжает работать.
+        let (fs, ring, _) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.ring_store.fail_store_at = Some(*ring.stores.borrow());
+        assert!(matches!(v.rotate(), Err(VaultError::Keyring(_))));
+        assert_eq!(epochs(&ring), (vec![1], 0));
+        v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+        v.save().unwrap();
+        v.rotate().unwrap();
+        assert_eq!(epochs(&ring), (vec![2], 0));
+        // Конец ротации: оба ключа на месте, повтор в том же экземпляре её завершает.
+        let (fs, ring, before) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.ring_store.fail_store_at = Some(*ring.stores.borrow() + 1);
+        assert!(matches!(v.rotate(), Err(VaultError::Keyring(_))));
+        assert_eq!(epochs(&ring), (vec![1, 2], 2));
+        v.save().unwrap();
+        v.rotate().unwrap();
+        assert_eq!(epochs(&ring), (vec![2], 0));
+        assert_eq!(content(&v), before);
+        // open(): обычная ошибка по-прежнему в rotation_pending, хранилище открыто.
+        let (fs, ring, before) = prepared();
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.ring_store.fail_store_at = Some(*ring.stores.borrow() + 1);
+        assert!(v.rotate().is_err());
+        drop(v);
+        let rs = MemKeyring { saved: ring.saved.clone(), stores: ring.stores.clone(), fail_store_at: Some(*ring.stores.borrow()), ..Default::default() };
+        let (mut v, rep) = V::open_fast(fs.restart(), rs, dir(), rng()).unwrap();
+        assert!(matches!(rep.rotation_pending, Some(VaultError::Keyring(_))));
+        assert_eq!(content(&v), before);
+        v.save().unwrap();
     }
 }
