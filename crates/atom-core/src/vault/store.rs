@@ -37,7 +37,7 @@ pub trait FsOps {
     fn rename_replace(&mut self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove(&mut self, path: &Path) -> io::Result<()>;
     fn exists(&mut self, path: &Path) -> bool;
-    /// Имена всех файлов папки (без подпапок). Ошибка — ошибка: неполный список не
+    /// Имена всех файлов папки (без подпапок), включая символические ссылки. Ошибка — ошибка: неполный список не
     /// выдаётся за полный.
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>>;
 }
@@ -79,7 +79,8 @@ impl FsOps for StdFs {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            if entry.file_type()?.is_file() {
+            // Не `is_file()`: для символической ссылки он `false`, и ссылка пропала бы из списка.
+            if !entry.file_type()?.is_dir() {
                 // Имя не в UTF-8 — не наше; но и не пропускаем молча.
                 out.push(entry.file_name().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "имя файла не UTF-8"))?);
             }
@@ -3667,5 +3668,84 @@ mod tests {
         let ring = MemKeyring::default();
         assert!(matches!(Vault::create(StdFs, ring.clone(), d.clone(), rng()).map(|_| ()), Err(VaultError::Io { .. })));
         assert!(ring.saved.borrow().is_none() && !d.exists());
+    }
+
+    // ---------- Символические ссылки: след прежнего хранилища может быть и ссылкой ----------
+
+    /// Настоящая ссылка. Если система не разрешает её создать, тест падает, а не считается
+    /// пройденным: на Windows нужны права администратора или режим разработчика.
+    fn symlink(target: &Path, link: &Path, to_dir: bool) {
+        #[cfg(windows)]
+        let r = if to_dir { std::os::windows::fs::symlink_dir(target, link) } else { std::os::windows::fs::symlink_file(target, link) };
+        #[cfg(unix)]
+        let r = {
+            let _ = to_dir;
+            std::os::unix::fs::symlink(target, link)
+        };
+        r.unwrap_or_else(|e| panic!("ПРОВЕРКА НЕ ПРОВЕДЕНА: система не дала создать символическую ссылку: {e}"));
+    }
+
+    /// Новая папка `vault` и рядом, вне её, цели ссылок.
+    fn link_dirs(test: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("atom-vault-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (d, out) = (root.join("vault"), root.join("outside"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::create_dir_all(out.join("folder")).unwrap();
+        std::fs::write(out.join("old"), b"old vault").unwrap();
+        (root, d, out)
+    }
+
+    #[test]
+    fn create_refuses_next_to_symlinked_traces() {
+        let (root, d, out) = link_dirs("symlink-trace");
+        // Цель — файл, папка или её нет вовсе (битая ссылка).
+        for (target, to_dir) in [("old", false), ("folder", true), ("missing", false)] {
+            for name in ["vault.atv.corrupt-1", "vault.atv.1", MAIN_TMP, GEN_HINT] {
+                let case = format!("{name} → {target}");
+                let link = d.join(name);
+                symlink(&out.join(target), &link, to_dir);
+                let kind = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap().file_type().unwrap();
+                assert!(kind.is_symlink() && !kind.is_file() && !kind.is_dir(), "{case}: ссылка — не файл и не папка");
+                assert_eq!(StdFs.list(&d).unwrap(), vec![name.to_string()], "{case}: ссылка есть в списке");
+
+                let ring = MemKeyring::default();
+                let err = Vault::create(StdFs, ring.clone(), d.clone(), rng()).map(|_| ()).unwrap_err();
+                assert_eq!(err, VaultError::NoReadableVault, "{case}");
+                assert!(ring.saved.borrow().is_none(), "{case}: набор ключей создан");
+                assert_eq!(*ring.stores.borrow(), 0, "{case}: store() вызывался");
+                assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "{case}: в папке появились файлы");
+                assert_eq!(std::fs::read_link(&link).unwrap(), out.join(target), "{case}: ссылка изменена");
+                assert_eq!(std::fs::read(out.join("old")).unwrap(), b"old vault", "{case}: цель изменена");
+                assert_eq!(std::fs::read_dir(out.join("folder")).unwrap().count(), 0, "{case}");
+                assert!(!out.join("missing").exists(), "{case}");
+
+                if to_dir && cfg!(windows) {
+                    std::fs::remove_dir(&link).unwrap();
+                } else {
+                    std::fs::remove_file(&link).unwrap();
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn foreign_symlinks_do_not_block_create() {
+        let (root, d, out) = link_dirs("symlink-foreign");
+        symlink(&out.join("old"), &d.join("notes.txt"), false);
+        symlink(&out.join("folder"), &d.join("backup"), true);
+        symlink(&out.join("missing"), &d.join("my-vault.atv"), false);
+        let ring = MemKeyring::default();
+        let mut v = Vault::create(StdFs, ring.clone(), d.clone(), rng()).unwrap();
+        v.add_entry("https://a.example", "a", "", b"p", 1).unwrap();
+        v.save().unwrap();
+        drop(v);
+        assert_eq!(Vault::open(StdFs, ring, d.clone(), rng()).unwrap().0.len(), 1);
+        for (name, target) in [("notes.txt", "old"), ("backup", "folder"), ("my-vault.atv", "missing")] {
+            assert_eq!(std::fs::read_link(d.join(name)).unwrap(), out.join(target), "{name}");
+        }
+        assert_eq!(std::fs::read(out.join("old")).unwrap(), b"old vault");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
