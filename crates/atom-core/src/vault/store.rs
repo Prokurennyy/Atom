@@ -36,7 +36,9 @@ pub trait FsOps {
     /// Переименовать с заменой существующего файла.
     fn rename_replace(&mut self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove(&mut self, path: &Path) -> io::Result<()>;
-    fn exists(&mut self, path: &Path) -> bool;
+    /// Занято ли имя (в том числе ссылкой). «Нет» — только если система ответила «не найден»;
+    /// ошибка доступа — ошибка, а не отсутствие.
+    fn exists(&mut self, path: &Path) -> io::Result<bool>;
     /// Имена всех файлов папки (без подпапок), включая символические ссылки. Ошибка — ошибка: неполный список не
     /// выдаётся за полный.
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>>;
@@ -72,8 +74,12 @@ impl FsOps for StdFs {
     fn remove(&mut self, path: &Path) -> io::Result<()> {
         std::fs::remove_file(path)
     }
-    fn exists(&mut self, path: &Path) -> bool {
-        path.exists()
+    fn exists(&mut self, path: &Path) -> io::Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
@@ -389,7 +395,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
 
     /// Новое хранилище. Ключ сохраняется в набор ключей ДО первого файла (Д3).
     pub fn create(mut fs: F, mut ring_store: R, dir: PathBuf, mut rng: Box<dyn RandomSource>) -> Result<Self, VaultError> {
-        if ring_store.load()?.is_some() || fs.exists(&dir.join(MAIN)) {
+        if ring_store.load()?.is_some() || retry(&mut fs, &DEFAULT_DELAYS, "проверка наличия файла", |fs| fs.exists(&dir.join(MAIN)))? {
             return Err(VaultError::AlreadyExists);
         }
         // Та же проверка папки, что и перед пустым хранилищем в `recover_and_load`: рядом со
@@ -444,8 +450,20 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         Ok(())
     }
 
-    /// «Файла нет» — только если так ответило само чтение: `exists()` выдаёт за отсутствие
-    /// и ошибку доступа.
+    /// Занято ли имя. Ошибка — «неизвестно»: вызывающий обязан остановиться, а не считать
+    /// файл отсутствующим.
+    fn exists(&mut self, name: &str) -> Result<bool, VaultError> {
+        let path = self.path(name);
+        let delays = self.retry_delays;
+        retry(&mut self.fs, &delays, "проверка наличия файла", |fs| fs.exists(&path))
+    }
+
+    /// Достоверно известно, что файла нет.
+    fn is_gone(&mut self, name: &str) -> bool {
+        matches!(self.exists(name), Ok(false))
+    }
+
+    /// «Файла нет» — только если так ответило само чтение.
     fn read_file(&mut self, name: &str) -> ReadOutcome {
         let path = self.path(name);
         let delays = self.retry_delays;
@@ -466,9 +484,6 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
     /// Ошибка чтения — ошибка: по ней нельзя судить, нужен ли старый ключ.
     fn inspect(&mut self, name: &'static str) -> Result<Option<Result<Header, FileProblem>>, VaultError> {
         let path = self.path(name);
-        if !self.fs.exists(&path) {
-            return Ok(None);
-        }
         let delays = self.retry_delays;
         let bytes = match retry(&mut self.fs, &delays, "ротация: проверка файла", |fs| fs.read(&path, MAX_FILE)) {
             Ok(b) => b,
@@ -498,9 +513,6 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
 
     fn header_nonce(&mut self, name: &str) -> Option<[u8; NONCE_LEN]> {
         let path = self.path(name);
-        if !self.fs.exists(&path) {
-            return None;
-        }
         let bytes = self.fs.read(&path, MAX_FILE).ok()?;
         Header::parse(&bytes).ok().map(|h| h.nonce)
     }
@@ -520,12 +532,12 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         let target = format!("{prefix}{}", max.checked_add(1).ok_or(VaultError::Limit("номер отложенного файла"))?);
         let from = self.path(name);
         let to = self.path(&target);
-        if self.fs.exists(&to) {
+        if self.exists(&target)? {
             return Err(VaultError::Format("имя для отложенного файла занято"));
         }
         let delays = self.retry_delays;
         retry(&mut self.fs, &delays, "перенос повреждённого файла", |fs| fs.rename_replace(&from, &to))?;
-        if !self.fs.exists(&to) || self.fs.exists(&from) {
+        if !self.exists(&target)? || self.exists(name)? {
             return Err(VaultError::Format("перенос в .corrupt-N не подтверждён"));
         }
         Ok(target)
@@ -557,21 +569,22 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
     fn shift_backups(&mut self, notes: &mut Vec<&'static str>, quarantined: &mut Vec<String>) -> Shift {
         let main_p = self.path(MAIN);
         let marker_p = self.path(SHIFT_TMP);
-        if !self.fs.exists(&main_p) {
-            return Shift::NoMain;
-        }
-        let had_marker = self.fs.exists(&marker_p);
+        let delays = self.retry_delays;
+        let main = match retry(&mut self.fs, &delays, "сдвиг: чтение vault.atv", |fs| fs.read(&main_p, MAX_FILE)) {
+            Err(VaultError::Io { kind: io::ErrorKind::NotFound, .. }) => return Shift::NoMain,
+            other => other,
+        };
+        let Ok(had_marker) = self.exists(SHIFT_TMP) else {
+            notes.push("наличие vault.atv.1.tmp не удалось проверить: файлы не тронуты");
+            return Shift::Partial;
+        };
         // Отказ до первого переноса: при маркере сдвиг мог быть начат раньше.
         let not_started = if had_marker { Shift::Partial } else { Shift::NotShifted };
-        let delays = self.retry_delays;
 
         // 1. Только чтение: vault.atv, маркер, поколения.
-        let main = match retry(&mut self.fs, &delays, "сдвиг: чтение vault.atv", |fs| fs.read(&main_p, MAX_FILE)) {
-            Ok(b) => b,
-            Err(_) => {
-                notes.push("vault.atv не прочитался: история не сдвинута");
-                return not_started;
-            }
+        let Ok(main) = main else {
+            notes.push("vault.atv не прочитался: история не сдвинута");
+            return not_started;
         };
         let Ok((main_h, _)) = check_file(&self.ring, &main, true) else {
             // Вызывающий держит проверенный vault.atv.tmp; повреждённый оригинал откладывается.
@@ -654,7 +667,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                     return Shift::Partial;
                 }
                 let _ = self.fs.remove(&marker_p);
-                return if self.fs.exists(&marker_p) { Shift::Partial } else { Shift::NotShifted };
+                return if self.is_gone(SHIFT_TMP) { Shift::NotShifted } else { Shift::Partial };
             }
         }
 
@@ -665,7 +678,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
                     let untouched = self.slot_is(GENS[1], Some(&s2.hash)) && self.slot_is(GENS[2], slots[2].as_ref().map(|s| &s.hash));
                     if untouched && !had_marker {
                         let _ = self.fs.remove(&marker_p);
-                        if !self.fs.exists(&marker_p) {
+                        if self.is_gone(SHIFT_TMP) {
                             notes.push("сдвиг .2 → .3 не удался: история не сдвинута");
                             return Shift::NotShifted;
                         }
@@ -688,9 +701,6 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
 
     fn read_slot(&mut self, name: &str) -> Result<Option<Slot>, VaultError> {
         let p = self.path(name);
-        if !self.fs.exists(&p) {
-            return Ok(None);
-        }
         let delays = self.retry_delays;
         match retry(&mut self.fs, &delays, "проверка прошлой версии", |fs| fs.read(&p, MAX_FILE)) {
             // Глубокая проверка: каждый текущий пароль и каждый элемент истории открываются.
@@ -704,12 +714,10 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
     /// `main` — уже прошедший глубокую проверку `vault.atv`.
     fn classify_marker(&mut self, main: &[u8]) -> Result<Marker, VaultError> {
         let p = self.path(SHIFT_TMP);
-        if !self.fs.exists(&p) {
-            return Ok(Marker::None);
-        }
         let delays = self.retry_delays;
         let b = match retry(&mut self.fs, &delays, "чтение vault.atv.1.tmp", |fs| fs.read(&p, MAX_FILE)) {
             Ok(b) => b,
+            Err(VaultError::Io { kind: io::ErrorKind::NotFound, .. }) => return Ok(Marker::None),
             Err(VaultError::Io { kind: io::ErrorKind::InvalidData, .. }) => return Ok(Marker::Unknown),
             Err(e) => return Err(e),
         };
@@ -722,12 +730,12 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         })
     }
 
-    /// Содержимое файла — ровно `hash` (`None` — файла нет). Ошибка чтения — «нет».
+    /// Содержимое файла — ровно `hash` (`None` — файла нет). Ошибка чтения — «не подтверждено».
     fn slot_is(&mut self, name: &str, hash: Option<&Hash>) -> bool {
         let p = self.path(name);
-        match (self.fs.exists(&p), hash) {
-            (false, None) => true,
-            (true, Some(h)) => self.fs.read(&p, MAX_FILE).is_ok_and(|b| sha(&b) == *h),
+        match (self.fs.read(&p, MAX_FILE), hash) {
+            (Err(e), None) => e.kind() == io::ErrorKind::NotFound,
+            (Ok(b), Some(h)) => sha(&b) == *h,
             _ => false,
         }
     }
@@ -743,22 +751,28 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
     /// `.1` уже равна `vault.atv`: оставшаяся копия `.1.tmp` лишняя.
     fn drop_marker(&mut self, notes: &mut Vec<&'static str>) -> Shift {
         let p = self.path(SHIFT_TMP);
-        if self.fs.exists(&p) {
-            let _ = self.fs.remove(&p);
-            if self.fs.exists(&p) {
-                notes.push("лишний vault.atv.1.tmp не удалён");
-                return Shift::Partial;
-            }
+        if self.is_gone(SHIFT_TMP) {
+            return Shift::Done;
         }
-        Shift::Done
+        let _ = self.fs.remove(&p);
+        if self.is_gone(SHIFT_TMP) {
+            return Shift::Done;
+        }
+        notes.push("лишний vault.atv.1.tmp не удалён");
+        Shift::Partial
     }
 
     /// При открытии без доведения `.tmp`: завершить начатый сдвиг. Если переносов ещё не
     /// было, маркер — лишняя копия `vault.atv`: он убирается, история не сдвигается.
     fn settle_shift(&mut self, report: &mut OpenReport) {
-        let marker_p = self.path(SHIFT_TMP);
-        if !self.fs.exists(&marker_p) {
-            return;
+        match self.exists(SHIFT_TMP) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(_) => {
+                report.notes.push("наличие vault.atv.1.tmp не удалось проверить: файлы не тронуты");
+                report.history_pending = true;
+                return;
+            }
         }
         let (main_p, delays) = (self.path(MAIN), self.retry_delays);
         let main = retry(&mut self.fs, &delays, "сдвиг: чтение vault.atv", |fs| fs.read(&main_p, MAX_FILE));
@@ -813,12 +827,16 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         retry(&mut self.fs, &delays, "переименование vault.gen", |fs| fs.rename_replace(&tmp, &dst))
     }
 
-    fn read_gen_hint(&mut self) -> u64 {
+    /// Поколение из `vault.gen`; 0 — файла нет или в нём не число. `None` — не прочитался:
+    /// что в нём, неизвестно, и перезаписывать его нельзя.
+    fn read_gen_hint(&mut self) -> Option<u64> {
         let p = self.path(GEN_HINT);
-        if !self.fs.exists(&p) {
-            return 0;
+        let delays = self.retry_delays;
+        match retry(&mut self.fs, &delays, "чтение vault.gen", |fs| fs.read(&p, 32)) {
+            Ok(b) => Some(std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)),
+            Err(VaultError::Io { kind: io::ErrorKind::NotFound | io::ErrorKind::InvalidData, .. }) => Some(0),
+            Err(_) => None,
         }
-        self.fs.read(&p, 32).ok().and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse().ok())).unwrap_or(0)
     }
 
     /// Записать новый файл с проверкой: 1) временный файл со сбросом на диск; 2) чтение
@@ -984,7 +1002,7 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         // vault.atv.1.tmp здесь НЕ удаляется: это маркер незавершённого сдвига (см. ниже).
         for t in ["vault.atv.1.rot.tmp", "vault.atv.2.rot.tmp", "vault.atv.3.rot.tmp", "vault.gen.tmp"] {
             let p = self.path(t);
-            if self.fs.exists(&p) {
+            if !self.is_gone(t) {
                 let _ = self.fs.remove(&p);
             }
         }
@@ -1063,7 +1081,10 @@ impl<F: FsOps, R: KeyringStore> Vault<F, R> {
         }
 
         // 3. Подсказка vault.gen (Д13).
-        let hint = self.read_gen_hint();
+        let hint = self.read_gen_hint().unwrap_or_else(|| {
+            report.notes.push("vault.gen не прочитался: откат не проверен, подсказка не тронута");
+            self.generation
+        });
         if report.recovered_from.is_none() && hint > self.generation {
             report.rollback_warning = true;
         }
@@ -1606,11 +1627,22 @@ pub(crate) mod testkit {
             }
             Ok(())
         }
-        fn exists(&mut self, path: &Path) -> bool {
-            // Правило "exists": как `Path::exists` при ошибке доступа — «нет», хотя файл есть.
+        fn exists(&mut self, path: &Path) -> io::Result<bool> {
+            // Правило "exists": код 0 — «нет», хотя файл есть; иначе — ошибка с этим кодом.
+            // Сами проверки наличия операциями с диском не считаются.
             let name = path.file_name().unwrap().to_string_lossy().to_string();
-            let hidden = self.rules.iter().any(|r| r.op == "exists" && name.ends_with(r.name));
-            !hidden && self.files.borrow().contains_key(path)
+            for r in self.rules.iter_mut().filter(|r| r.op == "exists" && name.ends_with(r.name)) {
+                if r.code == 0 {
+                    return Ok(false);
+                }
+                if r.after > 0 {
+                    r.after -= 1;
+                } else if r.times > 0 {
+                    r.times = r.times.saturating_sub(1);
+                    return Err(io::Error::from_raw_os_error(r.code));
+                }
+            }
+            Ok(self.files.borrow().contains_key(path))
         }
         fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
             let c = self.begin("list", dir)?;
@@ -3746,6 +3778,164 @@ mod tests {
             assert_eq!(std::fs::read_link(d.join(name)).unwrap(), out.join(target), "{name}");
         }
         assert_eq!(std::fs::read(out.join("old")).unwrap(), b"old vault");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // ---------- exists(): ошибка доступа — не «файла нет» ----------
+
+    /// Проверка наличия файла даёт ошибку `code`, само чтение работает.
+    fn stat_error(name: &'static str, code: i32) -> Rule {
+        Rule { op: "exists", name, code, times: usize::MAX, after: 0 }
+    }
+
+    #[test]
+    fn hidden_generation_is_never_overwritten() {
+        // Место поколения не считается свободным, если его наличие не удалось проверить.
+        for name in [MAIN, GENS[0], GENS[1], GENS[2]] {
+            for code in [5, 1117] {
+                let case = format!("{name}, код {code}");
+                let (fs, ring, _) = prepared();
+                let old = mabc(&fs);
+                let (mut v, _) = reopen(&fs, &ring).unwrap();
+                v.fs.rules = vec![stat_error(name, code)];
+                v.add_entry("https://d.example", "d", "", b"p", 4).unwrap();
+                let expect = content(&v);
+                assert!(v.save().unwrap().backup_copied, "{case}");
+                assert_history(&case, &fs, &ring, [&old[0], &old[1], &old[2]]);
+                assert_eq!(content(&reopen(&fs, &ring).unwrap().0), expect, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_generation_stops_shift() {
+        // Не читается и само содержимое: ни одно поколение не сдвинуто и не перезаписано.
+        for name in GENS {
+            let (fs, ring, _) = prepared();
+            let before = gens_snapshot(&fs);
+            let (mut v, _) = reopen(&fs, &ring).unwrap();
+            v.fs.rules = vec![stat_error(name, 5), Rule { op: "read", name, code: 5, times: usize::MAX, after: 0 }];
+            let rep = v.save().unwrap();
+            assert!(!rep.backup_copied && !rep.notes.is_empty(), "{name}");
+            assert!(gens_snapshot(&fs) == before, "{name}: поколения изменены");
+        }
+    }
+
+    #[test]
+    fn hidden_damaged_generation_keeps_old_key() {
+        for name in GENS {
+            let (fs, ring, before) = prepared();
+            let mut b = bytes_of(&fs, name);
+            *b.last_mut().unwrap() ^= 1;
+            put(&fs, name, b);
+            let snap = fs.snapshot();
+            let (mut v, _) = reopen(&fs, &ring).unwrap();
+            v.fs.rules = vec![stat_error(name, 5)];
+            assert_eq!(v.rotate().unwrap_err(), VaultError::RotationBlocked { file: name, problem: FileProblem::Auth });
+            assert_eq!(epochs(&ring), (vec![1], 0), "{name}: ключ не удалён");
+            assert!(*fs.files.borrow() == *snap.borrow(), "{name}: диск изменён");
+            assert_eq!(content(&v), before);
+        }
+    }
+
+    #[test]
+    fn unknown_marker_state_blocks_replacing_main() {
+        // Сдвиг остановлен на последнем шаге; наличие .1.tmp проверить нельзя.
+        for code in [5, 1117] {
+            let (fs, ring, mut v, old, expect) = failed_last_step();
+            let snap = fs.snapshot();
+            v.fs.rules = vec![stat_error(SHIFT_TMP, code)];
+            assert!(matches!(v.save(), Err(VaultError::HistoryPending(_))), "код {code}");
+            for n in [MAIN, SHIFT_TMP, GENS[0], GENS[1], GENS[2]] {
+                let p = dir().join(n);
+                assert!(fs.files.borrow().get(&p) == snap.borrow().get(&p), "код {code}: {n} изменён");
+            }
+            v.fs.rules.clear();
+            v.save().unwrap();
+            assert_history("проверка снова доступна", &fs, &ring, [&old[0], &old[1], &old[2]]);
+            assert_eq!(content(&reopen(&fs, &ring).unwrap().0), expect);
+        }
+        // Открытие без vault.atv.tmp: сдвиг не объявляется завершённым, диск не тронут.
+        let (fs, ring, v, old, _) = failed_last_step();
+        drop(v);
+        fs.files.borrow_mut().remove(&dir().join(MAIN_TMP));
+        let snap = fs.snapshot();
+        let (_, rep) = open_with(&fs, &ring, vec![stat_error(SHIFT_TMP, 5)]).unwrap();
+        assert!(rep.history_pending && !rep.notes.is_empty());
+        assert!(*fs.files.borrow() == *snap.borrow(), "диск изменён");
+        assert!(!reopen(&fs, &ring).unwrap().1.history_pending);
+        assert_history("повторное открытие", &fs, &ring, [&old[0], &old[1], &old[2]]);
+    }
+
+    #[test]
+    fn quarantine_needs_a_proven_free_name() {
+        // Нельзя узнать, свободно ли имя .corrupt-1: повреждённый файл не переносится.
+        let (fs, ring, _) = prepared();
+        fs.files.borrow_mut().get_mut(&dir().join(GENS[2])).unwrap()[0] ^= 0xFF;
+        let before = gens_snapshot(&fs);
+        let (mut v, _) = reopen(&fs, &ring).unwrap();
+        v.fs.rules = vec![stat_error("vault.atv.3.corrupt-1", 5)];
+        let rep = v.save().unwrap();
+        assert!(!rep.backup_copied && rep.quarantined.is_empty() && !rep.notes.is_empty());
+        assert!(gens_snapshot(&fs) == before);
+        assert!(!names(&fs).contains(&"vault.atv.3.corrupt-1".to_string()));
+        // То же при открытии: повреждённый vault.atv остаётся на месте, открытие — ошибка.
+        let (fs, ring, _) = prepared();
+        fs.files.borrow_mut().get_mut(&dir().join(MAIN)).unwrap()[70] ^= 1;
+        let snap = fs.snapshot();
+        let err = open_with(&fs, &ring, vec![stat_error("vault.atv.corrupt-1", 5)]).unwrap_err();
+        assert!(matches!(err, VaultError::Io { code: Some(5), .. }), "{err}");
+        assert!(*fs.files.borrow() == *snap.borrow(), "диск изменён");
+    }
+
+    #[test]
+    fn create_stops_when_presence_is_unknown() {
+        for code in [5, 1117] {
+            for present in [false, true] {
+                let fs = MemFs::new();
+                if present {
+                    put(&fs, MAIN, vec![1, 2, 3]);
+                }
+                let snap = fs.snapshot();
+                let (r, ring) = try_create(&fs, vec![stat_error(MAIN, code)]);
+                let err = r.unwrap_err();
+                assert!(matches!(err, VaultError::Io { code: Some(c), .. } if c == code), "{err}");
+                assert!(*fs.files.borrow() == *snap.borrow());
+                assert!(ring.saved.borrow().is_none() && *ring.stores.borrow() == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_gen_hint_is_not_overwritten() {
+        // vault.gen говорит об откате, но не читается: предупреждение не теряется навсегда.
+        let (fs, ring, _) = prepared();
+        put(&fs, GEN_HINT, b"99".to_vec());
+        for rules in [
+            vec![Rule { op: "read", name: GEN_HINT, code: 1117, times: usize::MAX, after: 0 }],
+            vec![stat_error(GEN_HINT, 5), Rule { op: "read", name: GEN_HINT, code: 5, times: usize::MAX, after: 0 }],
+        ] {
+            let (_, rep) = open_with(&fs, &ring, rules).unwrap();
+            assert!(!rep.notes.is_empty(), "непрочитанная подсказка отмечена");
+            assert_eq!(bytes_of(&fs, GEN_HINT), b"99".to_vec(), "vault.gen перезаписан");
+        }
+        assert!(open_with(&fs, &ring, vec![stat_error(GEN_HINT, 5)]).unwrap().1.rollback_warning);
+        assert!(reopen(&fs, &ring).unwrap().1.rollback_warning);
+    }
+
+    #[test]
+    fn real_exists_reports_errors() {
+        let (root, d, out) = link_dirs("exists");
+        std::fs::write(d.join("file"), b"1").unwrap();
+        symlink(&out.join("missing"), &d.join("dangling"), false);
+        assert!(StdFs.exists(&d.join("file")).unwrap());
+        assert!(StdFs.exists(&d.join("dangling")).unwrap(), "имя занято битой ссылкой");
+        assert!(!StdFs.exists(&d.join("none")).unwrap());
+        assert!(!StdFs.exists(&root.join("no-dir").join("none")).unwrap());
+        // Имя, которое система проверить не может: Path::exists() отвечает «нет».
+        let bad = d.join("a\0b");
+        assert!(!bad.exists());
+        assert!(StdFs.exists(&bad).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
