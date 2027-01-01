@@ -4358,4 +4358,39 @@ mod tests {
         assert!(d.join(GEN_HINT).exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn unknown_presence_after_removal_is_not_success() {
+        for code in ERR_CODES {
+            // Лишний маркер удалён (или нет), но перепроверить не удалось: сдвиг не завершён.
+            for remove_fails in [false, true] {
+                let (fs, ring, _) = prepared();
+                put(&fs, SHIFT_TMP, bytes_of(&fs, MAIN));
+                let mut rules = vec![Rule { after: 2, ..stat_error(SHIFT_TMP, code) }];
+                if remove_fails {
+                    rules.push(Rule { after: 0, ..count_removes(SHIFT_TMP) });
+                }
+                let (_, rep) = open_with(&fs, &ring, rules).unwrap();
+                assert!(rep.history_pending, "код {code}, удаление отказало: {remove_fails}");
+                assert!(!reopen(&fs, &ring).unwrap().1.history_pending);
+            }
+            // Копия в .1.tmp или перенос .2 → .3 не удались, уборка своей копии не подтверждена.
+            for failed in [
+                Rule { op: "copy", name: SHIFT_TMP, code: 5, times: usize::MAX, after: 0 },
+                Rule { op: "rename", name: GENS[1], code: 5, times: usize::MAX, after: 0 },
+            ] {
+                let case = format!("код {code}, отказ {} {}", failed.op, failed.name);
+                let (fs, ring, _) = prepared();
+                let old = mabc(&fs);
+                let (mut v, _) = reopen(&fs, &ring).unwrap();
+                v.fs.rules = vec![failed, stat_error_later(SHIFT_TMP, code)];
+                assert!(matches!(v.save(), Err(VaultError::HistoryPending(_))), "{case}");
+                assert!(v.fs.rules[1].times < usize::MAX, "{case}: проверка не отказала");
+                assert!(mabc(&fs) == old, "{case}: файлы изменены");
+                v.fs.rules.clear();
+                v.save().unwrap();
+                assert_history(&case, &fs, &ring, [&old[0], &old[1], &old[2]]);
+            }
+        }
+    }
 }
